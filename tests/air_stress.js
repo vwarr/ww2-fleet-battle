@@ -22,7 +22,7 @@ const N = +arg('n', 200), PARKED = +arg('parked', 0), SECS = +arg('secs', 8), VI
   await p.goto((process.env.BASE_URL || 'http://localhost:8000/') + 'index.html?auto' + (GAME ? '&wing=' + arg('wing', 1) : '') + '&v=' + Date.now());
   await p.waitForTimeout(3000);
   if (GAME) {   // the real game: a carrier round, director camera; every STEP sim s, fps over SECS with the airborne count
-    await p.evaluate(([OFF, SEED]) => { if (OFF && WW.planeRender) WW.planeRender.enabled = false; const hasCv = () => ['USN', 'IJN'].every(n => WW.world.ships.some(s => s.alive && s.nation === n && s.type === 'carrier' && !s.isBase));
+    await p.evaluate(([OFF, SEED]) => { if (WW.dayNight) WW.dayNight.force = 'day'; /* perf runs by day: a night round grounds every plane */ if (OFF && WW.planeRender) WW.planeRender.enabled = false; const hasCv = () => ['USN', 'IJN'].every(n => WW.world.ships.some(s => s.alive && s.nation === n && s.type === 'carrier' && !s.isBase));
       // --seed S: a seeded round (as determinism.js), the first of S, S+1, ... with a carrier on each side: on/off runs see the same battle
       const seeded = sd => { const G = WW.game; if (WW.aces) WW.aces.reset(); WW.terrain.generate(sd); WW.seedRandom(sd); G.seed = sd; WW.time.now = 0;
         G.composition = null; G.mode = 'auto'; G.startRound({ keepMap: true }); };
@@ -45,6 +45,7 @@ const N = +arg('n', 200), PARKED = +arg('parked', 0), SECS = +arg('secs', 8), VI
   }
   const info = await p.evaluate(([N, PARKED, OFF]) => {
     if (OFF && WW.planeRender) WW.planeRender.enabled = false;
+    if (WW.dayNight) WW.dayNight.force = 'day';   // perf runs by day
     // a round with a carrier on each side
     const hasCv = () => ['USN', 'IJN'].every(n => WW.world.ships.some(s => s.alive && s.nation === n && s.type === 'carrier' && !s.isBase));
     for (let k = 0; k < 30 && !hasCv(); k++) WW.game.startRound();
