@@ -187,7 +187,7 @@ window.WW = window.WW || {};
     let recPend = D.lq.length > 0, landAct = false;
     for (const p of WW.world.planes) {
       if (p.carrier !== c || !p.alive) continue;
-      if (p.state === 'rollout' || (p.state === 'landing' && p.deckPh === 'final')) landAct = true;
+      if (p.state === 'rollout' || (p.state === 'landing' && (p.deckPh === 'app' || p.deckPh === 'final'))) landAct = true;
       if (p.state === 'return' && WW.dist(p.x, p.z, c.x, c.z) < 140) recPend = true;
     }
     for (const col of D.cols) for (const e of col.e) if (e.ph === 'in' && e.lx - e.len / 2 < D.k.barrier) landAct = true;
@@ -195,7 +195,8 @@ window.WW = window.WW || {};
     const launchAct = D.launchers.some(p => p.deckPh !== 'queued');
     const launchPend = D.launchers.length > 0;
     // A strike load or a scramble (raid near) may break into a recovery; a CAP relief waits for the stack to clear
-    const urgent = !launchPend ? false : c._air && c._air.near > 0 && D.launchers.some(p => !p.target) ? 'scramble' : D.launchers.some(p => p.target) || (c._air && c._air.near > 0);
+    const scramble = c._air?.armed > 0 && D.launchers.some(p => p.kind === 'fighter' && !p.target && !p.search);
+    const urgent = scramble ? 'scramble' : D.launchers.some(p => p.target);
     let lqWait = 0; for (const p of D.lq) lqWait = Math.max(lqWait, now - (p.lqT === undefined ? now : p.lqT));
     // Hysteresis: a deck spotted for launch is not pushed forward for a short recovery. The first few back hold in
     // the stack (DEFER_N in the pattern, or the first held DEFER_WAIT s, or one short of fuel) unless only
@@ -205,21 +206,23 @@ window.WW = window.WW || {};
     const ready = settled(D);   // the deck re-spotted for the window it is in: the window clocks run from here
     D.waitT = launchPend && D.mode !== 'launch' ? D.waitT + (ready || D.spot !== 'fwd' ? dt : 0) : 0;
     D.winT += ready ? dt : 0;
-    // Windows: a launch window runs until the launch queue is empty (returning planes hold in the marshal stack),
-    // unless planes have held LQ_MAX s; a recovery window takes up to RW_N traps while launches wait, then yields
-    // (the plane in the groove lands first). Nothing waiting: recover if anyone is home, else idle (spotted for launch).
+    // Close the window to new traffic first, then let the last taxi or approach finish.
+    // A continuous launch queue must actually hand the deck to the returning flight.
     const prev = D.mode;
-    if (D.mode === 'launch' && launchPend && !(recPend && lqWait > (D.lq.length >= DEEP && urgent !== 'scramble' ? LQ_DEEP : LQ_MAX) && !launchAct && D.winT > LW_MIN)) { /* keep the launch window */ }
-    else if (D.mode === 'recover' && (landAct || (recPend && !yieldRec(D, urgent)))) { /* keep */ }
+    const closeLaunch = prev === 'launch' && recPend && D.winT > LW_MIN && lqWait > (D.lq.length >= DEEP && !scramble ? LQ_DEEP : LQ_MAX);
+    const closeRec = prev === 'recover' && yieldRec(D, urgent);
+    if (c.deckOut) D.mode = 'idle';
+    else if (launchAct) D.mode = 'launch';
+    else if (landAct || closeLaunch || (prev === 'recover' && recPend && !closeRec)) D.mode = 'recover';
     else D.mode = launchPend ? 'launch' : recPend ? 'recover' : 'idle';
-    if (c.deckOut) D.mode = 'idle';   // holed (ship_deck.js): nothing launches or lands; the queued wait below, the stack holds
+    D.closing = D.mode === prev && (closeLaunch || closeRec);
+    WW.airDeck.sequence(D);
     if (D.mode !== prev) { D.recN = 0; D.modeT = now; D.winT = 0; }
     // where the park should be: forward for a recovery at once; aft for a launch at once, but idle only after
     // idleHold s (no re-spot for a gap between returning flights)
     D.idleT = D.mode === 'idle' ? D.idleT + dt : 0;
     const want = D.mode === 'recover' ? 'fwd' : 'aft';
     if (want !== D.spot && (want === 'fwd' || D.mode === 'launch' || D.idleT > D.doc.idleHold)) D.spot = want;
-    D.closing = D.mode === 'recover' && yieldRec(D, urgent); // no new approaches: the window is closing
     // reconcile what is shown with what the carrier holds (launched from below / rearm counts)
     const t = counts(c), vis = { fighter: 0, dive: 0, torpedo: 0 };
     for (const col of D.cols) for (const e of col.e) vis[e.kind]++;
@@ -282,7 +285,7 @@ window.WW = window.WW || {};
   // strike, and the fighters in it are the next CAP): RW_DEEP traps or LW_DEEP s; a scramble still goes after RW_N.
   function yieldRec(D, urgent) {
     if (!D.launchers.length) return false;
-    if (urgent && urgent !== 'scramble' && D.lq.length >= DEEP) return D.recN >= RW_DEEP || D.waitT > LW_DEEP;
+    if (urgent !== 'scramble' && D.lq.length >= DEEP) return D.recN >= RW_DEEP || D.waitT > LW_DEEP;
     if (urgent) return D.recN >= RW_N || D.waitT > LW_MAX;
     return D.lq.length < 2 || D.waitT > LW_RELIEF;
   }
@@ -380,7 +383,7 @@ window.WW = window.WW || {};
       p.deckT += dt;
       switch (p.deckPh) {
         case 'queued': { // in the hangar until the deck is in launch mode and it is this plane's turn (one taxiing at a time)
-          if (D.mode !== 'launch' || D.launchers.some(q => q !== p && (q.deckPh === 'taxi' || q.deckPh === 'rise'))) break;
+          if (D.mode !== 'launch' || D.closing || D.launchers.some(q => q !== p && (q.deckPh === 'taxi' || q.deckPh === 'rise'))) break;
           if (D.launchers.find(q => q.deckPh === 'queued') !== p) break; // first come, first up
           if (!spotClear(D)) break;
           let pick = null, pc = null;

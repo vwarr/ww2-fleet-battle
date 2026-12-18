@@ -30,14 +30,38 @@ window.WW = window.WW || {};
     const n = doc(cv.nation), d = Math.min(n, cv.hangar.dive || 0);
     return { dive: d, torpedo: Math.min(n - d, cv.hangar.torpedo || 0) };
   }
-  // The harasser to strike near this carrier, or null: { u, why, victim }
+  // Use the same reported position on ordering and while waiting for a slot.
+  function inReach(cv, c) {
+    const u = c?.unit;
+    return u && u.alive && !u.sinking && !u.isBase && SIZE[u.type] && !u.submerged &&
+      WW.intel.age(c) <= FRESH && WW.dist2(cv.x, cv.z, c.x, c.z) <= REACH * REACH;
+  }
+  const current = (cv, u) => inReach(cv, WW.intel.known(cv.nation, u));
+  function standDown(cv) {
+    const orders = cv.ai.queue, waiting = cv._deck?.launchers;
+    for (let i = orders.length - 1; i >= 0; i--) {
+      const q = orders[i];
+      if (q.alert && !current(cv, q.target)) orders.splice(i, 1);
+    }
+    // Only the planes still below deck have drawn from the hangar and can
+    // be put back. From the elevator onward the crew finishes the sortie.
+    if (!waiting) return;
+    for (let i = waiting.length - 1; i >= 0; i--) {
+      const p = waiting[i];
+      if (!p.alert || !p.alive || p.state !== 'takeoff' || p.deckPh !== 'queued' || current(cv, p.target)) continue;
+      waiting.splice(i, 1);
+      cv.hangar[p.kind]++;
+      p.remove();
+    }
+  }
+  // The harasser to strike near this carrier, or null: { u, why, victim, want }
   function harasser(cv) {
     if (!WW.intel) return null;
     const own = WW.world.ships.filter(s => s.alive && !s.sinking && !s.isBase && s.nation === cv.nation && s.type !== 'submarine');
     let best = null, bs = -1e9;
     for (const c of WW.intel.enemyShips(cv.nation, { fresh: FRESH })) {
-      const u = c.unit; if (!u || !u.alive || u.sinking || u.isBase || !SIZE[u.type] || (u.type === 'submarine' && u.submerged)) continue;
-      const dcv = WW.dist(cv.x, cv.z, c.x, c.z); if (dcv > REACH) continue;
+      if (!inReach(cv, c)) continue;
+      const u = c.unit, dcv = WW.dist(cv.x, cv.z, c.x, c.z);
       let vic = null, why = null, vd = 1e9;
       for (const s of own) {
         const d = WW.dist(c.x, c.z, s.x, s.z);
@@ -49,15 +73,23 @@ window.WW = window.WW || {};
       }
       if (!vic) continue;
       let on = 0; for (const p of WW.world.planes) if (p.alive && p.nation === cv.nation && (u.type === 'pt' ? p.strafe === u : p.ordnance && p.target === u)) on++;
-      if (on >= SIZE[u.type]) continue;   // already being dealt with (a strike, or another carrier's alert)
+      // A sister deck can have ordered the entire section before the first
+      // bomber exists. Once drawn from the hangar it is counted above.
+      if (u.type !== 'pt') for (const s of own) {
+        if (s.type !== 'carrier' || !s.ai?.queue) continue;
+        for (const q of s.ai.queue) if (q.alert && q.target === u) on++;
+      }
+      const want = SIZE[u.type] - on;
+      if (want < (u.type === 'pt' ? 1 : 2)) continue;
       const s = (crip(vic) ? 60 : 0) + (u.type === 'cruiser' ? 40 : u.type === 'destroyer' ? 30 : 10) - vd * 0.3 - dcv * 0.1;
-      if (s > bs) { bs = s; best = { u, why, victim: vic }; }
+      if (s > bs) { bs = s; best = { u, why, victim: vic, want }; }
     }
     return best;
   }
   function tick(cv) {
     const a = cv.ai; if (!a || cv.isBase || !cv.hangar || !doc(cv.nation)) return;
-    if (WW.time.now - (a.alertT || -1e9) < COOL) return;
+    standDown(cv);
+    if (WW.time.now - (a.alertT ?? -1e9) < COOL) return;
     if (WW.dayNight && !WW.dayNight.canFly()) return;
     if (WW.airOps.underAttack && WW.airOps.underAttack(cv)) return;
     if (a.queue.some(q => q.alert)) return;
@@ -68,7 +100,7 @@ window.WW = window.WW || {};
       if (k) { a.alertT = WW.time.now; S.strafes = (S.strafes || 0) + 1; S.why[h.why] = (S.why[h.why] || 0) + 1; }
       return;
     }
-    const want = SIZE[h.u.type], hg = cv.hangar;
+    const want = h.want, hg = cv.hangar;
     let nd = Math.min(want, hg.dive || 0), nt = 0;
     if (nd < 2 && (h.u.type === 'destroyer' || h.u.type === 'cruiser')) nt = Math.min(want - nd, hg.torpedo || 0);
     if (nd + nt < 2) return;
@@ -90,5 +122,5 @@ window.WW = window.WW || {};
   }
   WW.on('weaponDropped', e => { const p = e && e.plane; if (p && p.alert && ST[p.nation]) ST[p.nation].drops++; });
   WW.on('roundStart', reset0);
-  WW.airAlert = { hold, harasser, launched, ALERT, SIZE, stats: ST };
+  WW.airAlert = { hold, harasser, current, launched, ALERT, SIZE, stats: ST };
 })();

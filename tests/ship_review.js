@@ -5,6 +5,7 @@
 //
 // Usage: node tests/ship_review.js [--seeds N=5] [--seed0 S=1] [--only standard,carrier_duel,midway,surface,odd]
 //        [--workers K] [--json FILE] [--trace SCEN:SEED]
+//   Clear daylight at sea: --only duel_day,pair_day --seeds 24
 //   --trace SCEN:SEED  also dump that round's ship tracks (every 1 s: position, heading, station, phase, role) to
 //                      tests/shots/ship_trace_SCEN_SEED.json, for tests/ship_tracks.js.
 // Metrics (per sample every 0.5 s of sim time; phase per side: 'surface' when an own gun ship has an enemy surface
@@ -16,6 +17,8 @@
 //             per round: a pair of live hulls (either side) closer than NEAR_GAP between the hulls (once per pair
 //             until they open past 1 L again)
 //   coherence mean resultant length of the headings of a group (carrier group, main body; >= 3 ships) in cruise
+//   support   fraction of eligible carrier samples with a fit friendly surface ship within 120, overall and during raids
+//   pacing    round outcomes and first carrier strike relative to the start of surface fire
 //   broadside share of main-battery firing seconds (BB / CA) with the target 40-140 deg off the bow (A-arcs open)
 //   pt        main-battery rounds at PT boats (BB / CA; DD reported apart: its 5-inch is the PT's answer)
 //   chase     a ship whose target is beyond its main-gun range and opening or crossing: time until in range, against
@@ -36,9 +39,13 @@ const rep = (t, n) => Array(n).fill(t);
 const ODD = [['dd_swarm_vs_bb', rep('destroyer', 8), ['battleship']], ['bb4_vs_bb4', rep('battleship', 4), rep('battleship', 4)],
   ['cv3_vs_bb2ca2', rep('carrier', 3), ['battleship', 'battleship', 'cruiser', 'cruiser']], ['asymmetric', ['carrier', 'battleship', 'battleship', 'cruiser', 'cruiser', ...rep('destroyer', 3), 'submarine', 'pt', 'pt'], ['cruiser', 'destroyer', 'destroyer']],
   ['full_vs_pt2', ['carrier', 'battleship', 'battleship', 'cruiser', 'cruiser', 'destroyer', 'destroyer', 'destroyer'], ['pt', 'pt', 'pt', 'pt']]];
+const duel = ['carrier', 'destroyer', 'destroyer'];
+const pair = [...duel, 'carrier', 'cruiser', 'destroyer'];
 const SCEN = {
   standard: { random: true },
-  carrier_duel: { A: ['carrier', 'destroyer', 'destroyer'], B: ['carrier', 'destroyer', 'destroyer'] },
+  carrier_duel: { A: duel, B: duel },
+  duel_day: { A: duel, B: duel, base: 'none', dayClear: true },
+  pair_day: { A: pair, B: pair, base: 'none', dayClear: true },
   midway: { A: ['carrier', 'cruiser', 'destroyer', 'destroyer'], B: ['carrier', 'carrier', 'battleship', 'cruiser', 'destroyer', 'destroyer'], aFixed: 'USN', base: 'USN' },
   surface: { A: ['battleship', 'battleship', 'cruiser', 'cruiser', 'destroyer', 'destroyer', 'destroyer'], B: ['battleship', 'battleship', 'cruiser', 'cruiser', 'destroyer', 'destroyer', 'destroyer'] },
   odd: { odd: true },
@@ -51,6 +58,7 @@ function specFor(name, seed) {
   else if (sc.odd) { const o = ODD[seed % ODD.length]; s = { seed, A: o[1], B: o[2], aNation: seed % 2 ? 'USN' : 'IJN', cripple: -1, noStall: false, base: null, light: true, label: o[0] }; }
   else s = { seed, A: sc.A, B: sc.B, aNation: sc.aFixed || (seed % 2 ? 'USN' : 'IJN'), cripple: -1, noStall: !!sc.noStall, base: sc.base || null, light: true };
   s.scen = name;
+  s.dayClear = !!sc.dayClear;
   return s;
 }
 
@@ -64,11 +72,17 @@ function install(opt) {
   let S = null;
   function fresh() {
     S = { next: 0, trNext: 0, st: { cruise: [], air: [], surface: [] }, stKeep: { cruise: [], air: [], surface: [] }, lat: { cruise: [], air: [], surface: [] }, latKeep: { cruise: [], air: [], surface: [] }, nearWho: {}, roleT: { cruise: 0, air: 0, surface: 0 }, roleN: { cruise: 0, air: 0, surface: 0 },
+      firstStrike: null, support: { samples: 0, covered: 0, raids: 0, defended: 0 },
       nn: { cruise: [], air: [], surface: [] }, near: 0, nearSet: new Set(), coh: [], fire: new Map(), broad: 0, broadN: 0, ptMain: 0, ptMainDD: 0, mainShots: 0,
       chase: new Map(), chases: [], aa: [], lastHit: new Map(), fatal: {}, sunk: 0, trace: opt && opt.trace ? [] : null, fired: new Map(), air: [], cohG: {}, spreads: {}, phaseT: { cruise: 0, air: 0, surface: 0 } };
   }
   fresh();
   WW.on('roundStart', fresh);
+  WW.on('weaponDropped', e => {
+    const p = e && e.plane;
+    if (S.firstStrike === null && p && p.carrier && !p.carrier.isBase && !p.alert && p.opp !== 'scout' &&
+        (p.kind === 'dive' || p.kind === 'torpedo')) S.firstStrike = WW.game.roundTime;
+  });
   WW.on('shipHit', e => { try { if (S && e && e.ship) S.lastHit.set(e.ship, { t: WW.time.now, kind: e.kind || 'other' }); } catch (er) { R.err++; } });
   WW.on('shipSunk', s => { try { if (!S || !s || s.isBase) return; const h = S.lastHit.get(s), k = h && WW.time.now - h.t < 0.05 ? (h.kind === 'shell' || h.kind === 'torpedo' || h.kind === 'bomb' ? h.kind : 'other') : 'fire/flood'; S.fatal[k] = (S.fatal[k] || 0) + 1; S.sunk++; } catch (er) { R.err++; } });
   WW.on('shellFired', e => {
@@ -159,6 +173,22 @@ function install(opt) {
     const r1 = (-b - Math.sqrt(q)) / (2 * a), r2 = (-b + Math.sqrt(q)) / (2 * a), m = [r1, r2].filter(x => x > 0);
     return m.length ? Math.min(...m) : null;
   }
+  // Measure actual proximity, even when no escort was assigned. Only count
+  // working carriers after deployment, with a fit surface ship available.
+  function support(cv, ships) {
+    if (cv.sinking || cv.hp < 0.35 * cv.maxHp || WW.shipDeck.wrecked(cv) || WW.fleetCmd.side(cv.nation).brokenAt) return;
+    let nearest = Infinity;
+    for (const q of ships) {
+      if (!q.alive || q.sinking || q.nation !== cv.nation || !GUN[q.type] || q.hp < 0.35 * q.maxHp) continue;
+      nearest = Math.min(nearest, WW.dist(cv.x, cv.z, q.x, q.z));
+    }
+    if (!Number.isFinite(nearest)) return;
+    const s = S.support, covered = nearest <= 120;
+    s.samples++; if (covered) s.covered++;
+    if (WW.world.planes.some(p => p.nation !== cv.nation && armed(p) && WW.dist2(cv.x, cv.z, p.x, p.z) < 200 ** 2)) {
+      s.raids++; if (covered) s.defended++;
+    }
+  }
   function sample() {
     const t = now(), ships = WW.world.ships, Lu = L(), P = phases();
     for (const n in P) S.phaseT[P[n]] += DT;
@@ -235,6 +265,7 @@ function install(opt) {
     // AA escorts and the raid bearing
     if (WW.intel && WW.fleetCmd) for (const cv of ships) {
       if (!cv.alive || cv.type !== 'carrier' || cv.isBase) continue;
+      if (t >= 60) support(cv, ships);
       let rx = 0, rz = 0, rn = 0;
       for (const c of WW.intel.enemyPlanes(cv.nation)) { const u = c.unit; if (!armed(u)) continue; const d = WW.dist(cv.x, cv.z, c.x, c.z); if (d > RAID_R || d < 60) continue; rx += c.x; rz += c.z; rn++; }
       if (!rn) continue;
@@ -263,7 +294,7 @@ function install(opt) {
   R.flush = function () {
     for (const [s, c] of S.chase) if (c.at !== null && c.vt === null) S.chases.push({ at: c.at, vt: null, d0: Math.round(c.d0), type: s.type });
     return { st: S.st, stKeep: S.stKeep, lat: S.lat, latKeep: S.latKeep, nearWho: S.nearWho, cohG: S.cohG, spreads: S.spreads, pass: WW.docStats && WW.docStats.subPassShot ? WW.docStats.subPassShot.USN + WW.docStats.subPassShot.IJN : 0, roleT: S.roleT, roleN: S.roleN, nn: S.nn, near: S.near, coh: S.coh, broad: S.broad, broadN: S.broadN, ptMain: S.ptMain, ptMainDD: S.ptMainDD, mainShots: S.mainShots,
-      chases: S.chases, aa: S.aa, fatal: S.fatal, sunk: S.sunk, phaseT: S.phaseT, trace: S.trace, air: S.trace ? S.air : null, err: R.err, last: R.last || null };
+      chases: S.chases, aa: S.aa, support: S.support, firstStrike: S.firstStrike, fatal: S.fatal, sunk: S.sunk, phaseT: S.phaseT, trace: S.trace, air: S.trace ? S.air : null, err: R.err, last: R.last || null };
   };
   return true;
 }
@@ -283,7 +314,10 @@ async function runAll(list, trace) {
     await p.evaluate(install, { trace });
     while (next < list.length) {
       const i = next++, spec = list[i];
-      res[i] = Object.assign({ scen: spec.scen, seed: spec.seed, label: spec.label || null }, await p.evaluate(spec => { const o = window.__beh.run(spec); return { winner: o.winner, len: o.len, rec: window.__sr.flush() }; }, spec));
+      res[i] = Object.assign({ scen: spec.scen, seed: spec.seed, label: spec.label || null }, await p.evaluate(spec => {
+        const { winner, len, end, met } = window.__beh.run(spec);
+        return { winner, len, end, met, rec: window.__sr.flush() };
+      }, spec));
       process.stdout.write('.');
     }
     await p.close();
@@ -337,6 +371,19 @@ function report(rounds, label) {
   say(`== 5. CHASE: ${ch.length} closed (${out.chase.ghostOnly} where the tail chase never got there); time to gun range / pure tail chase p25 ${f2(out.chase.ratioP25)} p50 ${f2(out.chase.ratioP50)} p75 ${f2(out.chase.ratioP75)}; actual p50 ${out.chase.atP50} s, tail chase p50 ${out.chase.vtP50} s; vs the ideal intercept (top speed, best course) p25 ${f2(out.chase_ic.p25)} p50 ${f2(out.chase_ic.p50)} p75 ${f2(out.chase_ic.p75)}`);
   say(`   free chases (pressing / pursuing, or not on a formation guide): n ${out.chaseFree.n}, vs tail chase p25 ${f2(out.chaseFree.ratioP25)} p50 ${f2(out.chaseFree.ratioP50)} p75 ${f2(out.chaseFree.ratioP75)}, vs ideal intercept p50 ${f2(out.chaseFree.icP50)}`);
   out.aa = {};
+  const sumSupport = key => rounds.reduce((sum, r) => sum + r.rec.support[key], 0);
+  out.support = { samples: sumSupport('samples'), covered: sumSupport('covered'), raids: sumSupport('raids'), defended: sumSupport('defended') };
+  const cov = out.support;
+  if (cov.samples) say(`   Friendly surface ship within 120 of a carrier for ${pc(cov.covered / cov.samples)} of eligible samples, ${pc(cov.defended / cov.raids)} during raids`);
+  const strikes = rounds.filter(r => r.rec.firstStrike != null);
+  const early = strikes.filter(r => r.met === null || r.rec.firstStrike < r.met);
+  out.pacing = { rounds: rounds.length, strikes: strikes.length, airFirst: early.length,
+    USN: rounds.filter(r => r.winner === 'USN').length, IJN: rounds.filter(r => r.winner === 'IJN').length,
+    firstStrikeMedian: qs(strikes.map(r => r.rec.firstStrike), 0.5), timeouts: rounds.filter(r => r.end === 'time').length };
+  if (strikes.length) {
+    say(`   A carrier strike came before any surface fire in ${early.length}/${rounds.length} rounds. Median first strike at ${Math.round(out.pacing.firstStrikeMedian)} s over ${strikes.length} rounds with strikes.`);
+    say(`   USN wins ${out.pacing.USN}, IJN wins ${out.pacing.IJN}, timeouts ${out.pacing.timeouts}`);
+  }
   for (const n of ['USN', 'IJN']) { const a = []; for (const r of rounds) for (const x of r.rec.aa) if (x.n === n) a.push(x.off); const sa = []; for (const r of rounds) for (const x of r.rec.aa) if (x.n === n && x.st !== undefined) sa.push(x.st); out.aa[n] = { stP50: qs(sa, 0.5), stU45: sa.length ? sa.filter(v => v <= 45).length / sa.length : null, p50: qs(a, 0.5), p90: qs(a, 0.9), u45: a.length ? a.filter(v => v <= 45).length / a.length : null, n: a.length }; }
   say(`== 6. AA ESCORTS: nearest ring escort's bearing off the raid bearing (deg) USN p50 ${out.aa.USN.p50} p90 ${out.aa.USN.p90} within 45 ${pc(out.aa.USN.u45)} (n ${out.aa.USN.n}); IJN p50 ${out.aa.IJN.p50} p90 ${out.aa.IJN.p90} within 45 ${pc(out.aa.IJN.u45)} (n ${out.aa.IJN.n}); their stations: USN p50 ${out.aa.USN.stP50} within 45 ${pc(out.aa.USN.stU45)}, IJN p50 ${out.aa.IJN.stP50} within 45 ${pc(out.aa.IJN.stU45)}`);
   const sp = {}; let ps = 0; for (const r of rounds) { for (const k in (r.rec.spreads || {})) sp[k] = (sp[k] || 0) + r.rec.spreads[k]; ps += r.rec.pass || 0; }
@@ -367,4 +414,4 @@ if (require.main === module) {
     console.log(`(${((Date.now() - t0) / 1000).toFixed(0)} s)`);
   })().catch(e => { console.error(e); process.exit(1); });
 }
-module.exports = { install, report };
+module.exports = { install, report, specFor };

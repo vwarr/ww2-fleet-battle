@@ -47,7 +47,7 @@ window.WW = window.WW || {};
     dark: function () { return 1 - WW.daylight; },
     canFly: function () { return WW.daylight >= FLY_MIN && !(WW.weather && WW.weather.noFly); },   // a gale / typhoon grounds everything (weather.js)
     // s of flying light left (until daylight falls below RECALL), Infinity when it will not fail this round (the
-    // planner's sunset: air_boss.js orderStrike ETA, ai_carrier.js capWanted lands the CAP before dark)
+    // planner's sunset: air_boss.js orderStrike ETA, air_ops.js capWanted lands the CAP before dark)
     lightLeft: function () {
       if (D.pin != null || D.pinHour != null) return WW.daylight >= RECALL ? Infinity : 0;
       if (WW.daylight < RECALL) return 0;
@@ -73,20 +73,23 @@ window.WW = window.WW || {};
   // roundStart). Carriers with their screens alone have nothing to do at night: in 1942 they did not fly strikes in the
   // dark and their destroyers stayed with them (Spruance turned east the night of 4 June); such a round starts in the
   // middle watch instead (PREDAWN_START), so the dawn searches and strikes go a few minutes in.
-  var STRIKING = { battleship: 1, cruiser: 1, pt: 1 }, FLEET = { carrier: 1, battleship: 1, cruiser: 1, destroyer: 1 };
+  var FLEET = { carrier: 1, battleship: 1, cruiser: 1, destroyer: 1 };
   function nightAction() {
-    var S = WW.world ? WW.world.ships : [], cv = {}, dd = {}, force = {}, fleet = {}, i, s;
+    var S = WW.world ? WW.world.ships : [], cv = {}, dd = {}, line = {}, pt = {}, fleet = {}, i, s;
     for (i = 0; i < S.length; i++) {
       s = S[i]; if (!s.alive || s.isBase) continue;
-      if (s.type === 'carrier') cv[s.nation] = true;
-      if (s.type === 'destroyer') dd[s.nation] = true;
-      if (STRIKING[s.type]) force[s.nation] = true;
+      if (s.type === 'pt') pt[s.nation] = true;
+      else if (s.type === 'carrier') cv[s.nation] = (cv[s.nation] || 0) + 1;
+      else if (s.type === 'destroyer') dd[s.nation] = (dd[s.nation] || 0) + 1;
+      else if (s.type === 'cruiser' || s.type === 'battleship') line[s.nation] = (line[s.nation] || 0) + 1;
       if (FLEET[s.type]) fleet[s.nation] = true;
     }
     var sd = WW.sides();
     for (i = 0; i < sd.length; i++) {
       var n = sd[i], e = WW.enemyOf(n);
-      if ((force[n] || (dd[n] && !cv[n])) && fleet[e]) return true;
+      // Without enough destroyers, the last cruiser or battleship stays with its deck.
+      var freeLine = line[n] && line[n] + (dd[n] || 0) > (cv[n] || 0);
+      if ((pt[n] || freeLine || (dd[n] && !cv[n])) && fleet[e]) return true;
     }
     return false;
   }

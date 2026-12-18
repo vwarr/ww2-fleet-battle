@@ -98,15 +98,17 @@ window.WW = window.WW || {};
         if (o === this || o.removed || !(o.alive || o.sinking) || (o.submerged !== this.submerged)) continue; // steer clear of sinking hulls too
         const qx = this.x - o.x, qz = this.z - o.z;
         if (qx * qx + qz * qz >= sep2) continue; // beyond any separation radius: no push (same result, cheaper)
-        const hull = (st.length + o.stats.length) * 0.6 + 4; // a carrier's AA-ring escort may come inside its personal space (fleet_formation.js)
-        const r = this.ringCv === o || o.ringCv === this ? hull : Math.max(rs, SPACE[o.type] || 20, hull);
-        const ex = this.x - o.x, ez = this.z - o.z, d2 = ex * ex + ez * ez;
+        // A close escort can enter its carrier's wider buffer. Both still
+        // respect the escort's normal clearance when the carrier turns.
+        const hull = (st.length + o.stats.length) * 0.6 + 4;
+        const r = Math.max(hull, o.ringCv === this ? 0 : rs, this.ringCv === o ? 0 : SPACE[o.type] || 20);
+        const d2 = qx * qx + qz * qz;
         if (d2 < r * r && d2 > 1e-4) {
           const d = Math.sqrt(d2), k = (r - d) / r, w = (k + k * k * 4) * (o.nation === this.nation ? 1.5 : 0.6);
-          dx += (ex / d) * w; dz += (ez / d) * w;
+          dx += (qx / d) * w; dz += (qz / d) * w;
         }
-        if (o.alive && o.type !== 'pt' && this.type !== 'pt') { // closing on a collision course: turn away early (a ring escort and its carrier: inside the hull term only)
-          const c = WW.shipNav.cpaPush(this, o, this.ringCv === o || o.ringCv === this ? hull * 1.25 : r); if (c) { dx += c[0]; dz += c[1]; }
+        if (o.alive && o.type !== 'pt' && this.type !== 'pt') {
+          const c = WW.shipNav.cpaPush(this, o, r); if (c) { dx += c[0]; dz += c[1]; }
         }
       }
       // Soft edge avoidance: an inward push that grows fast inside EDGE_BAND, so ships turn off the map

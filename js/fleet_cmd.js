@@ -12,9 +12,9 @@ window.WW = window.WW || {};
   // A carrier whose flight deck is out for good (ship_deck.js wrecked; the enemy only as its planes saw it, knownWrecked):
   // no air cover, no air-war hold, no strike orders of her own; her strength an AA hull's (WRECK_P x POWER), and to the
   // enemy's strikes a heavy ship's worth to finish (WRECK_V), no longer the carrier that strikes back.
-  var WRECK_P = 0.4, WRECK_V = 9, wrecked = function (s) { return !!(WW.shipDeck && WW.shipDeck.wrecked(s)); };
+  var WRECK_P = 0.4, WRECK_V = 9;
   var kw = function (n, s) { return !!(WW.shipDeck && WW.shipDeck.knownWrecked(n, s)); }; // as side n knows it
-  var pw = function (s, n) { return POWER[s.type] * (kw(n, s) ? WRECK_P : 1); };
+  var pw = function (s, n, type) { return POWER[type || s.type] * (kw(n, s) ? WRECK_P : 1); };
   var GUNSHIP = { battleship: 1, cruiser: 1, destroyer: 1 };                                        // a fighting fleet needs one of these fit
   var BREAK = 0.15;    // broken: fit (hp >= CRIP) BB / CA / DD tonnage below this share of the side's starting BB / CA / DD tonnage
   var OUT_SHARE = 0.35, OUT_K = 0.4, BARE_K = 2; // or outfought: below OUT_SHARE of it and under OUT_K of the enemy's fit share (beaten)
@@ -42,17 +42,9 @@ window.WW = window.WW || {};
   // anything known out to STRIKE_FAR (the whole width: the 1942 strikes flew 8-12x visual range); DIST_K: the
   // distance at which a target's score halves (it scales with the map so near and far keep the old balance)
   var W0 = WW.cfg.MAP_W, STRIKE_AGE = 45, STRIKE_R = 0.6 * W0, STRIKE_FAR = 1.05 * W0, PURSUE_STRIKE_R = 1.3 * W0, DIST_K = 400 * W0 / WW.cfg.REF_W;
-  // The air-war hold (P6, docs/PLANE_REVIEW.md): a side with carriers that can fly keeps its battle line, screen and
-  // flotilla with the carriers (fleet_groups.js stations) and its gun ships off targets beyond HOLD_REACH x their reach
-  // (ships_ai.js) until the first strikes have gone in: CLOSE_AFTER s after the first air drop of the round by either
-  // side's planes (the admiral has the strike results; never before CLOSE_MIN x ROUND_TIMEOUT), at the latest
-  // CLOSE_AT x ROUND_TIMEOUT; both times x (1.15 - 0.3 x aggression), the IJN a little sooner. Then the surface force
-  // closes for the gun fight while the second strikes fly, so the action keeps climbing (no lull after the opening
-  // strike). It ends early when the side's carriers are gone or crippled, when every enemy carrier it has seen is
-  // sunk (the air war is won), in the dark (no air war at night) or once it pursues / withdraws. A side without
-  // carriers closes from the start.
-  var CLOSE_AT = 0.3, CLOSE_MIN = 0.12, CLOSE_AFTER = 25, FLY_AHEAD = 60, firstDrop = 0;
-  var RAID_R = 130;     // enemy bombers this close to an own carrier: air raid
+  // The battle line waits for its own carrier strike to arrive. A failed search
+  // or a wave lost en route must still leave time for the surface action.
+  const CLOSE_AT = 0.25, CLOSE_MIN = 0.12, CLOSE_AFTER = 25;
   var TTK = 20;         // s: a target whose incoming fire kills it within TTK is saturated (no more shooters)
   var SECT_X = 6, SECT_Z = 4, LOOK_R = 110; // scout sectors; an own unit within LOOK_R of a sector centre has looked
   var HIT = 0.35;       // dps -> expected dps on a target at range
@@ -63,10 +55,12 @@ window.WW = window.WW || {};
   function newSide(n) {
     var B = { nation: n, t: -1e9, tickT: n === WW.sides()[0] ? 0 : TICK / 2, posture: 'search', postureAt: 0, late: false, timeLeft: 0,
       strength: { own: 0, known: 0, ratio: 1 }, fit: 0, hadFit: false, brokenAt: 0, doctrine: WW.fleetGroups.rollDoctrine(n),
-      startTons: -1, fitTons: 0, foeSeen: new Map(), foeLook: new Map(), foeFit: 0, foeTons: 0, pursueAt: 0, airWar: false, closeAt: 0, holdEnd: 0, foeCV: new Map(),
+      startTons: -1, fitTons: 0, foeSeen: new Map(), foeLook: new Map(), foeFit: 0, foeTons: 0, pursueAt: 0, airWar: false, firstDrop: null, closeAt: 0, holdEnd: 0, foeCV: new Map(),
       axis: { x: 0, z: 0, h: WW.sideSpec(n).heading }, enemyCentre: null, searchPoint: { x: 0, z: 0 },
-      groups: {}, orders: new Map(), focus: {}, incoming: new Map(), strikes: new Map(), airRaid: null, defend: [], sectors: [] };
-    ['main', 'carrier', 'screen', 'flotilla', 'pt', 'sub'].forEach(function (g) { B.groups[g] = { members: [], guide: { x: 0, z: 0 } }; B.focus[g] = []; });
+      groups: {}, orders: new Map(), focus: {}, incoming: new Map(), strikes: new Map(), airRaid: null, lastRaid: -Infinity, defend: [], sectors: [] };
+    ['main', 'carrier', 'screen', 'flotilla', 'pt', 'sub', 'withdraw'].forEach(function (g) { B.groups[g] = { members: [], guide: { x: 0, z: 0 } }; B.focus[g] = []; });
+    B.groups.carrier.decks = [];
+    B.groups.carrier.active = [];
     var W = WW.cfg.MAP_W, H = WW.cfg.MAP_H;
     for (var j = 0; j < SECT_Z; j++) for (var i = 0; i < SECT_X; i++) B.sectors.push({ x: (i + 0.5) * W / SECT_X, z: (j + 0.5) * H / SECT_Z, looked: 0, stale: 0, prio: 0 });
     return B;
@@ -83,10 +77,15 @@ window.WW = window.WW || {};
   function tick(B) {
     var now = WW.time.now, ships = WW.world.ships, I = WW.intel, d = B.doctrine, i, s, c;
     B.t = now;
+    // Night orders already account for the approach of dawn. A storm can
+    // close the decks for the entire round, even in full daylight.
+    B.canFlySoon = !WW.weather?.noFly && !WW.nightPlan.night();
     if (WW.threat) WW.threat.build(B.nation);
     WW.fleetGroups.assign(B, ships);
     // ---- strength and the enemy picture ----
-    var own = 0, known = 0, cs = I ? I.enemyShips(B.nation) : [], ex = 0, ez = 0, ew = 0, dmin = 1e9, nShip = 0;
+    var own = 0, known = 0, cs = I ? I.enemyShips(B.nation) : [], ex = 0, ez = 0, ew = 0, dmin = 1e9;
+    let tracked = false;
+    look(B, cs, now);
     for (i = 0; i < ships.length; i++) { s = ships[i]; if (s.alive && s.nation === B.nation) own += pw(s, B.nation) * (0.3 + 0.7 * s.hp / s.maxHp); }
     for (i = 0; i < cs.length; i++) {
       c = cs[i]; var u = c.unit; if (!u || !u.alive) continue;
@@ -94,8 +93,12 @@ window.WW = window.WW || {};
       // the enemy's island base is on the chart all round (island_base.js): no contact for the search, the centre of
       // the enemy or the strength picture (Fable F18; the base is base_ai.js's objective). Land units (Normandy) count.
       if (!u.isBase) {
-        nShip++;
-        known += (u.isLand ? u.power * (0.3 + 0.7 * u.hp / u.maxHp) : pw(u, B.nation) * (0.3 + 0.7 * knownHp(B, u))) * w; // land units: power; ships: the hp as last seen (F5)
+        const type = I.typeOf(c);
+        known += (u.isLand ? u.power * (0.3 + 0.7 * u.hp / u.maxHp) : pw(u, B.nation, type) * (0.3 + 0.7 * knownHp(B, u))) * w; // land units: power; ships: the hp as last seen (F5)
+        // An old sighting still counts towards estimated strength. Once even a
+        // pursuer would abandon the track it cannot steer the fleet any more.
+        if (age > PURSUE_AGE) continue;
+        if (!u.isLand && !u.sinking && (GUNSHIP[type] || type === 'carrier')) tracked = true;
         ex += c.x * w; ez += c.z * w; ew += w;
       }
       if (age <= ENGAGE_AGE) for (var j = 0; j < ships.length; j++) { s = ships[j]; if (s.alive && s.nation === B.nation && s.type !== 'submarine' && s.type !== 'pt') dmin = Math.min(dmin, WW.dist(s.x, s.z, c.x, c.z)); } // 'engage' on a current picture, not a stale report
@@ -108,26 +111,39 @@ window.WW = window.WW || {};
     // Broken: the fit battleship / cruiser / destroyer tonnage (hp >= CRIP) is below BREAK of what the side started
     // with. The side breaks off for home whatever the (fogged) strength ratio says (ai_endgame.js); main.js ends the
     // round when its ships have left the map ("retires") or are all sunk.
-    var fit = 0, fitT = 0, allT = 0, crip = WW.fleetGroups.CRIP;
+    var fit = 0, fitT = 0, allT = 0, heavy = false, crip = WW.fleetGroups.CRIP;
     for (i = 0; i < ships.length; i++) {
       s = ships[i]; if (!s.alive || s.sinking || s.nation !== B.nation || !GUNSHIP[s.type]) continue;
-      allT += s.stats.tons; if (s.hp >= crip * s.maxHp) { fit++; fitT += s.stats.tons; }
+      allT += s.stats.tons; if (s.hp >= crip * s.maxHp) { fit++; fitT += s.stats.tons; if (s.type !== 'destroyer') heavy = true; }
     }
     if (B.startTons < 0) B.startTons = allT;  // first tick: the side's starting surface combatants
     B.fit = fit; B.fitTons = fitT; if (fit) B.hadFit = true;   // a side that never had gun ships (a PT / sub raid) never "breaks"
-    if (B.hadCV === undefined) B.hadCV = B.groups.carrier.members.some(function (q) { return q.type === 'carrier'; });
-    var bare = TUNE.airCover > 0 && B.hadCV && !fitCV(B.nation, null) && fitCV(WW.enemyOf(B.nation), B);  // air cover lost
-    var R = WW.fleetResolve, held = B.held = !!(R && R.striking(B));   // a carrier still striking holds the side in (fleet_resolve.js)
-    if (B.hadFit && !B.brokenAt && beaten(fitT, B.startTons, B.foeFit, B.foeTons, fit, bare, held)) B.brokenAt = now;
-    // Pursue a broken enemy; when both sides are broken, the side with the larger fit share (its own true one against
-    // the enemy's as seen) turns to hunt instead of running.
-    var pursue = foeBroken(B, cs, now) && (!B.brokenAt || fitT / Math.max(1, B.startTons) > B.foeFit / Math.max(1, B.foeTons));
+    if (B.hadCV === undefined) B.hadCV = B.groups.carrier.decks.length > 0;
+    const R = WW.fleetResolve, held = B.held = !!(R && R.striking(B));
+    const airUp = knownAirPower(B, now);
+    const cover = fitCV(B);
+    const exposed = TUNE.airCover && B.hadCV && !cover && (!WW.dayNight || WW.dayNight.canFly());
+    const bare = exposed && airUp;
+    const pursuit = foeBroken(B, tracked, now, airUp, cover);
+    // Destroyers left without their carriers have no battle line to bring up.
+    // Let the last counterstrike play out before ordering them home.
+    // A raid can reveal enemy air power even if the scouts never saw its deck.
+    const raided = !B.foeCV.size && now - B.lastRaid < STRIKE_AGE * 3;
+    const screenOnly = exposed && !heavy && (airUp || raided) && !friendlyAirfield(B) && !WW.game.noRetire;
+    if (B.hadFit && !B.brokenAt) {
+      const lost = beaten(fitT, B.startTons, B.foeFit, B.foeTons, fit, bare, held);
+      if ((lost || (screenOnly && rt >= 90)) && !(B.hadCV && !heavy && strikeOut(B.nation))) {
+        B.brokenAt = now;
+        B.screenRetiring = screenOnly;
+      }
+    }
+    const pursue = pursuit && !B.screenRetiring && (!B.brokenAt || fitT / Math.max(1, B.startTons) > B.foeFit / Math.max(1, B.foeTons));
     if (pursue && !B.pursueAt) B.pursueAt = now;
     var low = rt > 60 && B.hadFit && B.strength.ratio < d.withdrawRatio && (!fit || !WW.game || WW.game.metT !== null);
     if (R) low = R.ratioWithdraw(B, low, now);   // hysteresis (fleet_resolve.js)
     if (rt > 60 && B.brokenAt && !pursue) B.posture = 'withdraw';
     else if (pursue) B.posture = 'pursue';
-    else if (!nShip) B.posture = 'search';
+    else if (!B.enemyCentre) B.posture = 'search';
     // the strength picture alone turns a side away only once the fleets have met (main.js metT), as the outfought rule
     // (beaten) does, or when it has no fit gun ship to fight with: before that the admiral's picture of the enemy
     // surface force is a set of scout reports, and both navies' doctrine sought the decisive surface action (balance
@@ -142,16 +158,14 @@ window.WW = window.WW || {};
     if (prev && B.posture !== prev && !hardP(B.posture) && !hardP(prev) && now - (B.postureAt || -1e9) < POST_DWELL) B.posture = prev;
     if (B.posture !== prev) B.postureAt = now;
     if (B.posture === 'withdraw' && !B.brokenAt && !held && WW.game && WW.game.metT !== null && now - B.postureAt >= WD_BREAK) B.brokenAt = now; // F15: a real retirement (not while its carriers strike: it opens the range)
-    var aw = airWar(B, cs, rt); if (B.airWar && !aw) B.holdEnd = rt; B.airWar = aw; // holdEnd: when the surface force was let go (tests)
+    var aw = airWar(B, rt, airUp); if (B.airWar && !aw) B.holdEnd = rt; B.airWar = aw; // holdEnd: when the surface force was let go (tests)
     if (WW.nightPlan) WW.nightPlan.tick(B, cs, now); // night orders: B.nightMode, the carriers' night station, flares (night_plan.js)
     // ---- axis of advance: toward the enemy's last-known centre, else the search point ----
     sectors(B, now);
     // (no enemy ship known: the enemy's island when the objective is to neutralize it (base_ai.js; the Midway plan steamed
     // for the island while it searched for the carriers), else the search point)
     var ob = B.objective, tgt = B.enemyCentre || (ob && ob.kind === 'neutralize' && ob.state !== 'neutralized' ? ob : null) || B.searchPoint;
-    WW.fleetGroups.stations(B); // sets B.axis.x/z (main guide); uses last tick's axis heading
-    B.axis.h = Math.atan2(tgt.z - B.axis.z, tgt.x - B.axis.x);
-    WW.fleetGroups.stations(B);
+    WW.fleetGroups.stations(B, tgt);
     if (WW.fleetSearch) WW.fleetSearch.tick(B, cs, now); // long search, PT pair spots, PT deep runs (fleet_search.js)
     // ---- incoming fire, focus targets, strikes, air raid ----
     B.incoming.clear();
@@ -164,15 +178,6 @@ window.WW = window.WW || {};
     focus(B, cs, now);
     strikes(B, cs, now);
     B.objective = WW.baseAI ? WW.baseAI.objective(B) : null; // the fight for the island (base_ai.js)
-    B.airRaid = null;
-    var pl = I ? I.enemyPlanes(B.nation) : [];
-    for (i = 0; i < pl.length; i++) {
-      var p = pl[i].unit; if (!p || !p.alive || (p.kind !== 'dive' && p.kind !== 'torpedo')) continue;
-      for (j = 0; j < B.groups.carrier.members.length; j++) {
-        s = B.groups.carrier.members[j];
-        if (s.type === 'carrier' && WW.dist(s.x, s.z, pl[i].x, pl[i].z) < RAID_R) { B.airRaid = B.airRaid || { carrier: s, n: 0 }; B.airRaid.n++; }
-      }
-    }
   }
 
   function lateNow(B, rt) {
@@ -182,18 +187,15 @@ window.WW = window.WW || {};
     return !!(D && D.canFly() && D.level(D.roundT() + DUSK_AHEAD) < D.FLY_MIN);
   }
   // The air-war hold (see CLOSE_AT): true while the side keeps its surface force with its carriers.
-  function airWar(B, cs, rt) {
-    var i, u, cv = 0, d = B.doctrine;
-    var T = WW.cfg.ROUND_TIMEOUT, k = 1.15 - 0.3 * d.aggression;
-    B.closeAt = firstDrop ? Math.min(T * CLOSE_AT * k, Math.max(T * CLOSE_MIN * k, firstDrop + CLOSE_AFTER * k)) : T * CLOSE_AT * k;
-    for (i = 0; i < cs.length; i++) { u = cs[i].unit; if (u && u.type === 'carrier' && !B.foeCV.has(u.id)) B.foeCV.set(u.id, u); }
-    var M = B.groups.carrier.members;
-    for (i = 0; i < M.length; i++) if (M[i].type === 'carrier' && M[i].hp >= WW.fleetGroups.CRIP * M[i].maxHp && !wrecked(M[i])) cv++;
-    if (!cv || rt >= B.closeAt || B.posture === 'pursue' || B.posture === 'withdraw' || B.posture === 'press') return false;
-    var won = B.foeCV.size > 0, now = WW.time.now; B.foeCV.forEach(function (q) { if (!knownGone(B, q, now)) won = false; }); // as seen (F5)
-    if (won) return false;
-    var D = WW.dayNight; // flying now, or within FLY_AHEAD s (a dawn round waits for the light)
-    return !D || D.canFly() || D.level(D.roundT() + FLY_AHEAD) >= D.FLY_MIN;
+  function airWar(B, rt, airUp) {
+    if (B.holdEnd || !B.canFlySoon) return false; // once released, the line stays out
+    const k = 1.15 - 0.3 * B.doctrine.aggression;
+    const limit = WW.cfg.ROUND_TIMEOUT * k;
+    B.closeAt = B.firstDrop === null ? limit * CLOSE_AT :
+      WW.clamp(B.firstDrop + CLOSE_AFTER * k, limit * CLOSE_MIN, limit * CLOSE_AT);
+    if (rt >= B.closeAt || B.posture === 'pursue' || B.posture === 'withdraw' || B.posture === 'press') return false;
+    if (!B.groups.carrier.active.some(q => airGroup(q) > 0)) return false;
+    return !B.foeCV.size || airUp;
   }
 
   // Pursuit (fog of war): every enemy gun ship the side has seen this round is remembered; the enemy is judged
@@ -203,54 +205,63 @@ window.WW = window.WW || {};
   // seen (she was in sight within SEEN_LOSS s of going down or leaving the map); B.foeLook: id -> { hp, t }.
   var SEEN_LOSS = 30;
   function look(B, cs, now) {
-    var F = WW.intel ? WW.intel.T.FRESH : 3;
-    for (var i = 0; i < cs.length; i++) { var u = cs[i].unit; if (u && now - cs[i].seenAt <= F) B.foeLook.set(u.id, { hp: u.hp / u.maxHp, t: cs[i].seenAt }); }
+    for (const c of cs) {
+      const u = c.unit;
+      if (!u || u.isLand || u.isBase || now - c.seenAt > WW.intel.T.FRESH) continue;
+      const type = WW.intel.typeOf(c);
+      B.foeLook.set(u.id, { hp: u.hp / u.maxHp, t: c.seenAt, type });
+      // A corrected identification replaces the old entry on both plots.
+      if (type === 'carrier') B.foeCV.set(u.id, u); else B.foeCV.delete(u.id);
+      if (GUNSHIP[type]) B.foeSeen.set(u.id, u); else B.foeSeen.delete(u.id);
+    }
   }
   function knownGone(B, u, now) { var k = B.foeLook.get(u.id); return (!u.alive || u.sinking || u.escaped) && !!k && (u.goneAt || now) - k.t < SEEN_LOSS; }
   function knownHp(B, u) { var k = B.foeLook.get(u.id); return k ? k.hp : 1; }
   WW.on('shipSunk', function (s) { if (s && s.goneAt === undefined) s.goneAt = WW.time.now; });
   WW.on('shipEscaped', function (s) { if (s && s.goneAt === undefined) s.goneAt = WW.time.now; });
-  function foeBroken(B, cs, now) {
-    look(B, cs, now);
-    for (var i = 0; i < cs.length; i++) { var u = cs[i].unit; if (u && GUNSHIP[u.type] && !B.foeSeen.has(u.id)) B.foeSeen.set(u.id, u); }
+  function knownAirPower(B, now) {
+    for (const q of B.foeCV.values()) {
+      if (!knownGone(B, q, now) && knownHp(B, q) >= WW.fleetGroups.CRIP && !kw(B.nation, q) &&
+          !(WW.staff && WW.staff.provenBare(B.nation, q))) return true;
+    }
+    return false;
+  }
+  function foeBroken(B, tracked, now, airUp, cover) {
     var all = 0, fitT = 0, crip = WW.fleetGroups.CRIP;
     B.foeSeen.forEach(function (u) { all += u.stats.tons; if (!knownGone(B, u, now) && knownHp(B, u) >= crip) fitT += u.stats.tons; });
     B.foeTons = all; B.foeFit = fitT;
-    if (!WW.game || WW.game.roundTime <= 60) return false;
-    // latched: once pursuing, a side keeps at it with no contact while the enemy still has a seen gun ship or a known
-    // carrier afloat (the strike range, the escape-route search and the run for the enemy's edge stay on)
-    if (B.pursueAt && !cs.length) { var any = false; B.foeSeen.forEach(function (u) { if (!knownGone(B, u, now)) any = true; }); return any || foeCarrier(B); }
-    if (!cs.length) return false;
-    if (all === 0) { // an enemy with no gun ships at all (carriers only): its carriers are unescorted, fit gun ships hunt them
-      if (!B.fit) return false;
-      for (var k = 0; k < cs.length; k++) if (cs[k].unit && cs[k].unit.type === 'carrier' && cs[k].unit.alive) return true;
-      return false;
-    }
-    // the enemy's air cover as seen: every enemy carrier seen is sunk or crippled, and an own carrier can fly
-    var cover = false, airUp = false;  // airUp: one that still strikes (not seen wrecked either: fleet_resolve.js)
-    B.foeCV.forEach(function (q) { if (!knownGone(B, q, now) && knownHp(B, q) >= WW.fleetGroups.CRIP && !(WW.staff && WW.staff.provenBare && WW.staff.provenBare(B.nation, q))) { cover = true; if (!kw(B.nation, q)) airUp = true; } });   // as known (F5): a deck our strikes found bare (air_staff.js) is no cover
-    var bare = TUNE.airCover > 0 && B.foeCV.size > 0 && !cover && fitCV(B.nation, null);
-    return beaten(fitT, all, B.fitTons, B.startTons, 1, bare, !!(WW.fleetResolve && WW.fleetResolve.foeStriking(airUp)));
+    // A plotted island or a passing PT boat cannot sustain a fleet pursuit.
+    if (!tracked || !WW.game || WW.game.roundTime <= 60) return false;
+    if (all === 0) return B.fit > 0 && !B.held;
+    const bare = TUNE.airCover && B.foeCV.size > 0 && !airUp && cover;
+    return beaten(fitT, all, B.fitTons, B.startTons, 1, bare, WW.fleetResolve?.foeStriking(B, airUp));
   }
-  // the strike planes a carrier still has: in the hangar, being rearmed and in the air (a planeless deck is no air cover)
+  // Inventory includes every returning airplane. For the decision to stay
+  // in combat, only count the next deck load and the strike already out.
   var COVER_N = 6;
-  function airGroup(q) {
-    var h = q.hangar; if (!h) return 0;
-    var k = (h.dive || 0) + (h.torpedo || 0), P = WW.world.planes, i;
-    if (q.rearm) for (i = 0; i < q.rearm.length; i++) if (q.rearm[i].kind !== 'fighter') k++;
-    for (i = 0; i < P.length; i++) if (P[i].alive && P[i].carrier === q && (P[i].kind === 'dive' || P[i].kind === 'torpedo')) k++;
+  const bomber = p => p.kind === 'dive' || p.kind === 'torpedo';
+  const committed = p => p.ordnance && !p.search && p.target &&
+    (p.state === 'takeoff' || p.state === 'transit' || p.state === 'attack');
+  function airGroup(q, readyOnly = false) {
+    if (!q.hangar) return 0;
+    let k = (q.hangar.dive || 0) + (q.hangar.torpedo || 0);
+    for (const r of q.rearm || []) if (bomber(r)) k++;
+    for (const p of WW.world.planes) {
+      if (p.alive && p.carrier === q && bomber(p) && (!readyOnly || committed(p))) k++;
+    }
     return k;
   }
-  // a fit (hp >= CRIP) carrier of nation n afloat that can fly now, with COVER_N or more strike planes; seenBy: only
-  // one the side seenBy knows of
-  function fitCV(n, seenBy) {
-    var D = WW.dayNight; if (D && !D.canFly()) return false;
-    var S = WW.world.ships;
-    for (var i = 0; i < S.length; i++) {
-      var q = S[i]; if (!q.alive || q.sinking || q.nation !== n || q.type !== 'carrier' || q.hp < WW.fleetGroups.CRIP * q.maxHp || kw(seenBy ? seenBy.nation : n, q) || airGroup(q) < COVER_N) continue;
-      if (!seenBy || seenBy.foeCV.has(q.id)) return true;
-    }
-    return false;
+  // Count only our own planes. Enemy air strength comes from the plot.
+  function fitCV(B) {
+    return (!WW.dayNight || WW.dayNight.canFly()) && B.groups.carrier.active.some(q => airGroup(q) >= COVER_N);
+  }
+  function friendlyAirfield(B) {
+    const base = WW.islandBase && WW.islandBase.base;
+    return base && base.nation === B.nation && !base.neutralized && WW.islandBase.runwayOpen();
+  }
+  function strikeOut(nation) {
+    return WW.world.planes.some(p => p.nation === nation && p.alive && bomber(p) && committed(p) &&
+      p.state !== 'takeoff' && p.target.alive && !p.target.sinking);
   }
   // The break rule, one for both views: the side's fit BB / CA / DD tonnage below BREAK of what it had; or, outfought,
   // below OUT_SHARE of it while its fit share is under OUT_K of the enemy's (one fit cruiser against an intact battle
@@ -267,16 +278,14 @@ window.WW = window.WW || {};
     if (bare) return true; // air cover lost (TUNE.airCover)
     return fitT < OUT_SHARE * all && fitT / all < OUT_K * foeFit / foeAll;
   }
-  function foeCarrier(B) { var S = WW.world.ships; for (var i = 0; i < S.length; i++) if (S[i].alive && S[i].type === 'carrier' && S[i].nation !== B.nation && WW.intel && WW.intel.known(B.nation, S[i])) return true; return false; }
   // Carrier defence: each own carrier's nearest known enemy gun ship inside DEFEND_R (seen in the last 30 s).
   function defend(B, cs, now) {
     B.defend.length = 0;
-    var cvs = B.groups.carrier.members;
-    for (var k = 0; k < cvs.length; k++) {
-      var cv = cvs[k], e = null, ed = DEFEND_R; if (cv.type !== 'carrier') continue;
+    for (const cv of B.groups.carrier.decks) {
+      let e = null, ed = DEFEND_R;
       for (var i = 0; i < cs.length; i++) {
         var c = cs[i], u = c.unit;
-        if (!u || !u.alive || u.submerged || !GUNSHIP[u.type] || u.isBase || u.isLand || now - c.seenAt > 30) continue; // an island cannot close on a carrier; a PT boat is no gun ship (no deck load at it)
+        if (!u || !u.alive || u.submerged || !GUNSHIP[WW.intel.typeOf(c)] || u.isBase || u.isLand || now - c.seenAt > 30) continue; // an island cannot close on a carrier; a PT boat is no gun ship (no deck load at it)
         var d = WW.dist(cv.x, cv.z, c.x, c.z); if (d < ed) { ed = d; e = u; }
       }
       if (e) B.defend.push({ carrier: cv, enemy: e, d: ed });
@@ -294,7 +303,8 @@ window.WW = window.WW || {};
       for (var i = 0; i < cs.length; i++) {
         var c = cs[i], u = c.unit;
         if (!u || !u.alive || now - c.seenAt > FRESH || (u.submerged && g !== 'screen')) continue;
-        var sc = (W[u.type] || 0) * VALUE[u.type] * (1.8 - knownHp(B, u)) / (1 + WW.dist(gd.x, gd.z, c.x, c.z) / 150) * (WW.admirals ? WW.admirals.targetK(u) : 1); // the enemy flagship: a modest bump
+        const type = WW.intel.typeOf(c);
+        var sc = (W[type] || 0) * VALUE[type] * (1.8 - knownHp(B, u)) / (1 + WW.dist(gd.x, gd.z, c.x, c.z) / 150) * (WW.admirals ? WW.admirals.targetK(u) : 1); // the enemy flagship: a modest bump
         if (sc > as) { b = a; bs = as; a = u; as = sc; } else if (sc > bs) { b = u; bs = sc; }
       }
       if (g === 'carrier' && B.defend.length) { F.push(B.defend[0].enemy); continue; }
@@ -302,47 +312,62 @@ window.WW = window.WW || {};
       if (b && bs > as * 0.6) F.push(b);
     }
   }
-  // Strike orders: per carrier, the best detected / last-known target within STRIKE_R (value, freshness,
-  // distance, AA around it). No contact in range: no order (a strike needs a reason).
-  var STRIKE_V = { carrier: 12, battleship: 9, cruiser: 5, destroyer: 2, submarine: 0, pt: 0 }; // no deck load at a sub: a surfaced sub near the fleet is the ready alert's (CAP / ASW patrol) job;
-  // none at a PT boat: torpedoes ran under her ~1 m draught and nobody level- or dive-bombed a 40 kn boat (only strafing: air_strafe.js)
-  // Destroyers and PT boats are no target for a deck-load strike while the side knows of bigger game afloat (an enemy
-  // carrier, battleship or cruiser seen this round): 1942 strike doctrine went for the carriers, then the heavy ships
-  // (Midway, Santa Cruz); a destroyer still draws one in self-defence (closing on a carrier) and in the pursuit, and an
-  // enemy with nothing bigger is struck as before (balance pass, Oct 2026: 35-40% of all drops went on destroyers and
-  // PT pickets, and air strikes sank whole small surface forces before the fleets met).
-  var SMALL = { destroyer: 1, pt: 1 };
+  const STRIKE_V = { carrier: 12, battleship: 9, cruiser: 5, destroyer: 2 };
   function bigFoe(B) {
-    var big = false, now = WW.time.now;
-    B.foeCV.forEach(function (u) { if (!knownGone(B, u, now)) big = true; });
-    if (!big) B.foeSeen.forEach(function (u) { if ((u.type === 'battleship' || u.type === 'cruiser') && !knownGone(B, u, now)) big = true; });
-    return big;
+    const now = WW.time.now;
+    for (const u of B.foeCV.values()) if (!knownGone(B, u, now)) return true;
+    for (const u of B.foeSeen.values()) if (B.foeLook.get(u.id).type !== 'destroyer' && !knownGone(B, u, now)) return true;
+    return false;
   }
+  function liveDeck(B, c) {
+    return WW.intel.typeOf(c) === 'carrier' && !kw(B.nation, c.unit) &&
+      knownHp(B, c.unit) >= WW.fleetGroups.CRIP && WW.intel.age(c) <= STRIKE_AGE;
+  }
+  // One order per deck. Protect the carrier first, then prefer an operational
+  // deck on a current report. Range and the existing score decide the rest.
   function strikes(B, cs, now) {
     B.strikes.clear();
-    var big = bigFoe(B);
-    var cvs = B.groups.carrier.members, pur = B.posture === 'pursue', AGE = pur ? PURSUE_AGE : STRIKE_AGE, RANGE = pur ? PURSUE_STRIKE_R : STRIKE_R * (B.doctrine.strikeRange || 1); // strikeRange: the admiral (admirals.js)
-    // the pursuit goes for the screen only once no big ship is on the plot (Mikuma, not her destroyers: Fable F4)
-    if (pur && big) { big = false; for (var j = 0; j < cs.length && !big; j++) { var cj = cs[j], uj = cj.unit, tj = WW.intel.typeOf ? WW.intel.typeOf(cj) : uj && uj.type; if (uj && uj.alive && !uj.sinking && !uj.submerged && !uj.isBase && (tj === 'carrier' || tj === 'battleship' || tj === 'cruiser') && now - cj.seenAt <= AGE) big = true; } }
-    for (var k = 0; k < cvs.length; k++) {
-      var cv = cvs[k]; if (cv.type !== 'carrier' || wrecked(cv)) continue;
-      var best = null, bc = null, bs = 0;
-      // within STRIKE_R first; with nothing there, anything known on the map (the planes have the fuel for it)
-      for (var pass = 0; pass < 2 && !best; pass++) for (var i = 0; i < cs.length; i++) {
-        var c = cs[i], u = c.unit, age = now - c.seenAt;
-        if (!u || !u.alive || u.submerged || age > AGE) continue;
-        var dd = WW.dist(cv.x, cv.z, c.x, c.z); if (dd > (pass ? Math.max(STRIKE_FAR, RANGE) : RANGE)) continue;
-        var aa = WW.threat ? WW.threat.danger(B.nation, c.x, c.z, { air: true }) : 0;
-        var dfd = B.defend.some(function (q) { return q.carrier === cv && q.enemy === u; }) ? 3 : 1; // self-defence first
-        var sv = u.isBase ? (WW.baseAI ? WW.baseAI.strikeValue(B, cv) : 0) : STRIKE_V[WW.intel.typeOf ? WW.intel.typeOf(c) : u.type] || 0; // the island base (base_ai.js)
-        if (sv > WRECK_V && kw(B.nation, u)) sv = WRECK_V;
-        if (!sv || (big && dfd === 1 && !u.isBase && SMALL[WW.intel.typeOf ? WW.intel.typeOf(c) : u.type])) continue; // as reported (intel misId)
-        var sc = dfd * Math.max(sv, dfd > 1 ? 4 : 0) * (1.6 - 0.6 * (u.isBase ? u.hp / u.maxHp : knownHp(B, u))) * (1 - age / (AGE * 1.5)) / (1 + dd / (pur ? DIST_K * 3 : DIST_K)) / (1 + aa / 40); // pursuit: distance matters less (the far carrier before the near cripple)
-        if (pur) sc *= runaway(B, u, c);
-        if (WW.admirals) sc *= WW.admirals.targetK(u);
-        if (sc > bs) { bs = sc; best = u; bc = c; }
+    B.airRaid = null;
+    const pur = B.posture === 'pursue', ageLimit = pur ? PURSUE_AGE : STRIKE_AGE;
+    const range = pur ? PURSUE_STRIKE_R : STRIKE_R * (B.doctrine.strikeRange || 1);
+    const contacts = cs.filter(c => c.unit && c.unit.alive && !c.unit.sinking && !c.unit.submerged && now - c.seenAt <= ageLimit);
+    const big = pur ? contacts.some(c => !c.unit.isBase && STRIKE_V[WW.intel.typeOf(c)] > STRIKE_V.destroyer) : bigFoe(B);
+    const assigned = new Map();
+    for (const cv of B.groups.carrier.decks) {
+      const hold = !!(WW.airOps && WW.airOps.underAttack(cv));
+      if (hold) {
+        B.lastRaid = now;
+        if (!B.airRaid) B.airRaid = { carrier: cv, n: WW.airOps.picture(cv).armed };
       }
-      if (best) B.strikes.set(cv.id, { target: best, contact: bc, score: bs, hold: !!(B.airRaid && B.airRaid.carrier === cv) });
+      if (B.orders.get(cv.id).role === 'withdraw') continue;
+      const defence = B.defend.find(q => q.carrier === cv);
+      let best = null;
+      for (const c of contacts) {
+        const u = c.unit, type = WW.intel.typeOf(c), age = now - c.seenAt;
+        const self = !!defence && defence.enemy === u;
+        if (big && !self && type === 'destroyer') continue;
+        const dd = WW.dist(cv.x, cv.z, c.x, c.z);
+        if (dd > Math.max(STRIKE_FAR, range)) continue;
+        let value = u.isBase && WW.baseAI ? WW.baseAI.strikeValue(B, cv) : STRIKE_V[type];
+        if (!value) continue;
+        const deck = liveDeck(B, c);
+        if (type === 'carrier' && !deck) value = WRECK_V;
+        const priority = self ? 3 : deck ? 2 : dd <= range ? 1 : 0;
+        if (best && best.priority > priority) continue;
+        const aa = WW.threat ? WW.threat.danger(B.nation, c.x, c.z, { air: true }) : 0;
+        const hp = u.isBase ? u.hp / u.maxHp : knownHp(B, u);
+        let score = value * (1.6 - 0.6 * hp) * (1 - age / (ageLimit * 1.5)) / (1 + dd / (pur ? DIST_K * 3 : DIST_K)) / (1 + aa / 40);
+        // Split comparable targets between decks. Concentrate when there's
+        // only one good report, or when a ship threatens the carrier itself.
+        score /= 1 + (assigned.get(u) || 0);
+        if (pur) score *= runaway(B, u, c);
+        if (WW.admirals) score *= WW.admirals.targetK(u);
+        if (!best || priority > best.priority || score > best.score) best = { target: u, contact: c, score, hold, priority, deck, self };
+      }
+      if (best) {
+        B.strikes.set(cv.id, best);
+        assigned.set(best.target, (assigned.get(best.target) || 0) + 1);
+      }
     }
   }
   // Pursuit division of labour: the gun ships take what they can catch, a ship with an own fit gun ship faster than
@@ -409,8 +434,12 @@ window.WW = window.WW || {};
   }
 
   reset();
-  WW.on('roundStart', function () { firstDrop = 0; });
-  WW.on('weaponDropped', function (e) { var p = e && e.plane; if (!firstDrop && p && (p.kind === 'dive' || p.kind === 'torpedo') && WW.game) firstDrop = Math.max(1, WW.game.roundTime); }); // a strike's drop (not a flying boat's bomb; ships' torpedoes have no plane)
+  WW.on('weaponDropped', function (e) {
+    const p = e && e.plane, B = p && sides[p.nation];
+    if (B && B.firstDrop === null && p.carrier && !p.carrier.isBase && !p.alert && p.opp !== 'scout' && bomber(p)) {
+      B.firstDrop = WW.game.roundTime;
+    }
+  });
   WW.on('roundStart', reset);
   WW.on('setupStart', reset);
 
@@ -418,7 +447,7 @@ window.WW = window.WW || {};
   function order(ship) { var B = sides[ship.nation]; return (B && B.orders.get(ship.id)) || null; }
   WW.fleetCmd = {
     TICK: TICK, VALUE: VALUE, TUNE: TUNE, stats: stats, update: update, reset: reset,
-    side: side, order: order, airGroup: airGroup,
+    side: side, order: order, airGroup: airGroup, liveDeck: liveDeck,
     seenHp: function (n, u) { var B = sides[n]; return B && u && !u.isBase && !u.isLand ? knownHp(B, u) : u ? u.hp / u.maxHp : 1; },   // an enemy ship's hp fraction as the side last saw it (F5)
     bigFoe: function (n) { var B = sides[n]; return !!B && bigFoe(B) && B.posture !== 'pursue'; },   // the SMALL rule's test (air_ops pickTarget near)
     doctrine: function (n) { var B = sides[n]; return B ? B.doctrine : null; },

@@ -283,9 +283,12 @@ window.WW = window.WW || {};
   function lullDead() {
     var G = WW.game, sd = WW.sides(), A = WW.fleetCmd && WW.fleetCmd.side(sd[0]), B = WW.fleetCmd && WW.fleetCmd.side(sd[1]);
     if (!A || !B || (A.hadFit && B.hadFit) || !G.lastHit || subOnly(sd[0]) || subOnly(sd[1]) || G.roundTime - G.lastHit < LULL_T) return false; // after the first attack; a submarine side has its own stall (main.js)
+    return !raidOut();
+  }
+  function raidOut() {
     var P = WW.world.planes;
-    for (var i = 0; i < P.length; i++) { var p = P[i]; if (p.alive && p.ordnance && OUTB[p.state] && (p.kind === 'dive' || p.kind === 'torpedo')) return false; }
-    return true;
+    for (var i = 0; i < P.length; i++) { var p = P[i]; if (p.alive && p.ordnance && OUTB[p.state] && (p.kind === 'dive' || p.kind === 'torpedo')) return true; }
+    return false;
   }
   function subOnly(n) { var S = WW.world.ships; for (var i = 0; i < S.length; i++) if (S[i].alive && S[i].nation === n && S[i].type !== 'submarine') return false; return true; }
   function nightDead() {
@@ -293,11 +296,14 @@ window.WW = window.WW || {};
     var S = WW.world.ships, fights = {}, fleet = {};
     for (var i = 0; i < S.length; i++) {
       var s = S[i]; if (!s.alive || s.sinking || s.escaped || s.isBase) continue;
-      if (fitGun(s) || (s.type === 'pt' && (!WW.supply || WW.supply.torpLeft(s) > 0))) fights[s.nation] = true;
+      // A guard staying with its deck through the night won't seek out a fight.
+      if (fitGun(s) && (side(s.nation)?.nightMode !== 'stand' || WW.fleetCmd.order(s)?.role !== 'escort' || engaged(s))) fights[s.nation] = true;
+      if (s.type === 'pt' && (!WW.supply || WW.supply.torpLeft(s) > 0)) fights[s.nation] = true;
       if (FLEET[s.type]) fleet[s.nation] = true;
     }
     var a = WW.sides()[0], b = WW.sides()[1];
-    return !(fights[a] && fleet[b]) && !(fights[b] && fleet[a]);
+    return !(fights[a] && fleet[b]) && !(fights[b] && fleet[a]) && !raidOut() &&
+      (!WW.game.lastHit || WW.game.roundTime - WW.game.lastHit >= NIGHT_T);
   }
 
   function update(dt) {

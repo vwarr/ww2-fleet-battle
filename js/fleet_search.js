@@ -7,9 +7,7 @@
 //   - PT spots: each PT pair gets its own ambush spot (island cover near its lane), at least PAIR_SEP from every
 //     other pair's spot; the wing lurks WING beside its leader. Lanes spread the pairs across the map; during a
 //     sweep the lanes advance toward the enemy (the PT line moves SWEEP_V u/s, up to the midline limit or deep).
-//   - light-ship sweep: with no battle line, screen or flotilla, a carrier's extra escorts (all but the first)
-//     sweep forward to the commander's search sectors during a long search.
-// Writes o.spot = { x, z } on PT orders (ai_pt.js lurkSpot reads it) and o.sx / o.sz on sweeping escorts.
+// Writes o.spot = { x, z } on PT orders (ai_pt.js lurkSpot reads it).
 // Reads only the side's own intel. No randomness.
 window.WW = window.WW || {};
 (function () {
@@ -31,8 +29,9 @@ window.WW = window.WW || {};
     for (i = 0; i < cs.length; i++) {
       c = cs[i]; u = c.unit; if (!u || !u.alive || u.isBase) continue;   // the enemy's island is always on the chart: no contact (F18)
       if (now - c.seenAt <= SEEN_AGE) B.contactT = rt;
-      if (HEAVY[u.type]) B.heavySeen = true;
-      if (u.type === 'carrier') cvKnown = true;
+      var type = WW.intel.typeOf(c);
+      if (HEAVY[type]) B.heavySeen = true;
+      if (type === 'carrier') cvKnown = true;
     }
     B.searchFor = rt - B.contactT;
     var G = B.groups; // a side of PT boats and subs only has short eyes: it goes looking sooner, and faster
@@ -44,9 +43,8 @@ window.WW = window.WW || {};
     var deep = !B.heavySeen && rt > 60 && (cvKnown || B.searchFor > DEEP_T || B.ptDeep);
     if (deep && !B.ptDeep) stats.deep++;
     B.ptDeep = deep;
-    barrier(B, rt);
+    barrier(B);
     ptSpots(B);
-    escortSweep(B);
   }
 
   // The base point of pair k's lane: the PT line (ahead of the main guide, or a fixed line for a PT-only side),
@@ -111,30 +109,17 @@ window.WW = window.WW || {};
     }
     return { x: p.x + Math.cos(h) * WING, z: p.z + Math.sin(h) * WING };
   }
-  // A long fruitless search: the surface force stops chasing sectors (two lone searchers sweeping each other's
-  // halves mirror each other and never meet) and patrols a north-south barrier line just short of the midline.
-  // fleet_cmd.js sectors() uses B.barrier as the search point while it is set.
-  function barrier(B, rt) {
-    var G = B.groups, W = WW.cfg.MAP_W, H = WW.cfg.MAP_H;
+  // After a long search, patrol just off the midline. A map-scaled buffer
+  // left the two patrols beyond visual range for their whole night sweep.
+  function barrier(B) {
+    var G = B.groups, H = WW.cfg.MAP_H;
     if (B.searchFor < BARRIER_T || B.blind || B.posture === 'pursue' || B.posture === 'withdraw' || !(G.main.members.length + G.screen.members.length + G.flotilla.members.length)) { B.barrier = null; return; }
-    var x = xAt(B.nation, -0.08), g = B.axis;
-    if (!B.barrier) B.barrier = { x: x, z: g.z < H / 2 ? H - 90 : 90 };
+    var x = WW.cfg.MAP_W / 2 + WW.sideSpec(B.nation).home.x * WW.cfg.L, g = B.axis;
+    // On an empty chart check the centre before turning up the patrol line.
+    if (!B.barrier) B.barrier = { x: x, z: !B.contactT ? H / 2 : g.z < H / 2 ? H - 90 : 90 };
     else if (WW.dist(g.x, g.z, B.barrier.x, B.barrier.z) < 70) B.barrier.z = B.barrier.z < H / 2 ? H - 90 : 90;
     B.barrier.x = x;
   }
-  // Long search with no battle line, screen or flotilla: the carrier's extra escorts sweep to search sectors.
-  function escortSweep(B) {
-    var G = B.groups;
-    if (!B.sweep || G.main.members.length || G.screen.members.length || G.flotilla.members.length) return;
-    var esc = G.carrier.members.filter(function (q) { return q.type !== 'carrier'; });
-    for (var i = 1; i < esc.length; i++) {
-      var o = B.orders.get(esc[i].id); if (!o || o.role === 'withdraw') continue;
-      var sp = WW.search ? WW.search.claim(B.nation, esc[i], esc[i].x, esc[i].z) : WW.fleetCmd.scoutPoint(B.nation, esc[i].x, esc[i].z);
-      if (!sp) continue;
-      o.sx = sp.x; o.sz = sp.z; o.role = 'sweep';
-    }
-  }
-
   WW.fleetSearch = { tick: tick, stats: stats, SWEEP_T: SWEEP_T, DEEP_T: DEEP_T };
   WW.on('roundStart', function () { for (var k in stats) stats[k] = 0; });
 })();

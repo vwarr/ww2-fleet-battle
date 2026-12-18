@@ -4,10 +4,11 @@
 // The recorder is read-only (no WW.rand, no writes to sim objects: its own per-plane state lives in Maps), like tests/flight_review_rec.js.
 //
 // Usage: node tests/air_defense.js [--seeds N=5] [--seed0 S=1] [--only standard,carrier_duel,midway] [--workers K] [--json FILE]
+// Use --only standard,duel_day,pair_day,midway --seeds 8 to compare flight paths with the ship review.
 // Per raider (an armed carrier / base bomber sortie): engaged by a fighter before its drop, shot down armed,
 // jettisoned, dropped; bucketed by the defending fighters within CAP_R of its target as it comes within 150 of it.
 'use strict';
-const fs = require('fs'), path = require('path');
+const fs = require('fs');
 const HL = require('./headless');
 const SB = require('./sim_behaviour');
 
@@ -15,18 +16,7 @@ const argv = HL.argv, arg = (k, d) => { const i = argv.indexOf(k); return i >= 0
 const SEEDS = +arg('--seeds', 5), SEED0 = +arg('--seed0', 1);
 const ONLY = arg('--only', 'standard,carrier_duel,midway').split(',');
 const JSON_OUT = arg('--json', null);
-const SCEN = {
-  standard: { random: true },
-  carrier_duel: { A: ['carrier', 'destroyer', 'destroyer'], B: ['carrier', 'destroyer', 'destroyer'] },
-  midway: { A: ['carrier', 'cruiser', 'destroyer', 'destroyer'], B: ['carrier', 'carrier', 'battleship', 'cruiser', 'destroyer', 'destroyer'], aFixed: 'USN', base: 'USN' }
-};
-function specFor(name, seed) {
-  const sc = SCEN[name];
-  const s = sc.random ? { seed, random: true, light: true } :
-    { seed, A: sc.A, B: sc.B, aNation: sc.aFixed || (seed % 2 ? 'USN' : 'IJN'), cripple: -1, noStall: false, base: sc.base || null, light: true };
-  s.scen = name;
-  return s;
-}
+const { specFor } = require('./ship_review');
 
 // ======================= PAGE SIDE =======================
 function install() {
@@ -40,7 +30,9 @@ function install() {
   let S = null;
   function cvD(p) { let d = 1e9; for (const s of WW.world.ships) if (s.alive && s.type === 'carrier' && !s.isBase && s.nation !== p.nation) d = Math.min(d, WW.dist(p.x, p.z, s.x, s.z)); return d < 1e9 ? Math.round(d) : null; }
   function fresh() {
-    S = { raid: new Map(), ring: new Map(), next: 0, slow: 0, idle: {}, swarm: [], swarmPh: {}, clump: { under: [], calm: [] }, pile: { under: 0, underN: 0, calm: 0, calmN: 0 },
+    const visual = { holding: 0, stacked: 0, crowded: 0, approach: 0, nearApproach: 0, nearHold: 0,
+      releases: 0, rushed: 0, stricken: 0, early: 0, earlyRushed: 0, earlyStricken: 0, noFall: 0 };
+    S = { visual, raid: new Map(), ring: new Map(), next: 0, slow: 0, idle: {}, swarm: [], swarmPh: {}, clump: { under: [], calm: [] }, pile: { under: 0, underN: 0, calm: 0, calmN: 0 },
       patt: [], lqMax: [], trapGap: [], trapLast: new Map(), modeT: {}, ldOut: { landed: 0, inStack: 0 }, armedL: { USN: 0, IJN: 0 }, bombers0: { USN: 0, IJN: 0 }, overhead: [] };
   }
   fresh();
@@ -57,6 +49,25 @@ function install() {
     return p;
   };
   const proj = new Map(), adT = new WeakMap();
+  // Measure the pose independently of the release code. The sim clock keeps
+  // moving during the victory shot even though the round clock has stopped.
+  const level = new WeakMap();
+  WW.on('weaponDropped', e => {
+    const p = e.plane;
+    if (e.kind !== 'torpedo' || p?.kind !== 'torpedo') return;
+    const v = S.visual;
+    v.releases++;
+    // shotDown marks the pilot lost before the event. The projectile's
+    // stricken flag is only set after the event returns.
+    if (!p.alive) v.stricken++;
+    else if (p.rushed) v.rushed++;
+    if (WW.time.now - (level.get(p) ?? WW.time.now) < 0.5 || p.y > 3 || Math.abs(p.vy) > 3) {
+      v.early++;
+      if (!p.alive) v.earlyStricken++;
+      else if (p.rushed) v.earlyRushed++;
+    }
+    if (!e.proj?.fall) v.noFall++;
+  });
   WW.on('weaponDropped', e => { try { if (S && e && e.plane && S.raid.has(e.plane)) { const r = S.raid.get(e.plane); if (!r.fate) { r.fate = 'dropped'; r.hit = 'miss'; if (e.proj) proj.set(e.proj, r); } } } catch (er) { R.err++; } });
   WW.on('weaponImpact', e => { try { if (!e || !proj.has(e.proj)) return; const r = proj.get(e.proj); proj.delete(e.proj); if (e.ship && e.ship.nation !== r.n && !e.dud) r.hit = 'hit'; } catch (er) { R.err++; } });
   const PP = WW.Plane.prototype, SD0 = PP.shotDown;
@@ -64,6 +75,10 @@ function install() {
 
   const U0 = WW.air.update;
   WW.air.update = function () {
+    for (const p of WW.world.planes) if (p.alive && p.kind === 'torpedo' && p.ordnance) {
+      if (p.phase !== 'run' || p.y > 3 || Math.abs(p.vy) > 3) level.delete(p);
+      else if (!level.has(p)) level.set(p, WW.time.now);
+    }
     const r0 = U0.apply(this, arguments);
     try { if (S && WW.game && WW.game.state === 'battle') while (now() >= S.next) { S.next += DT; sample(); } } catch (e) { R.err++; R.last = String(e.stack); }
     return r0;
@@ -71,6 +86,19 @@ function install() {
   function sample() {
     const t = now(), P = WW.world.planes, live = P.filter(p => p.alive && !p.removed);
     if (!S.b0) { S.b0 = true; for (const s of WW.world.ships) if (s.hangar && !s.isBase && s.type === 'carrier') S.bombers0[s.nation] += (s.hangar.dive || 0) + (s.hangar.torpedo || 0); }
+    // Test the descending line for close passes, including crossings of the holding pattern.
+    const approach = q => q.deckPh === 'app' || q.deckPh === 'final';
+    for (const p of live) if (p.state === 'landing' && approach(p) && p.carrier?._deck) {
+      S.visual.approach++;
+      let line = false, hold = false;
+      for (const q of p.carrier._deck.lq) {
+        if (q === p || !q.alive || Math.abs(q.y - p.y) >= 1.5 || WW.dist2(p.x, p.z, q.x, q.z) >= 9) continue;
+        if (approach(q)) line = true;
+        if (q.deckPh === 'marshal') hold = true;
+      }
+      if (line) S.visual.nearApproach++;
+      if (hold) S.visual.nearHold++;
+    }
     // raiders: engaged, jettisoned, defenders when they reach their target
     for (const p of live) if (p.kind === 'fighter' && p.foe && armed(p.foe) && S.raid.has(p.foe)) { const r = S.raid.get(p.foe); if (!r.eng) { r.eng = true; const tg = tgtOf(p.foe); r.engD = tg ? Math.round(WW.dist(p.foe.x, p.foe.z, tg.x, tg.z)) : null; r.engC = cvD(p.foe); } }
     const det = {}; for (const n of ['USN', 'IJN']) { det[n] = new Set(); if (WW.intel) for (const c of WW.intel.enemyPlanes(n)) det[n].add(c.unit); }
@@ -138,7 +166,19 @@ function install() {
       S.swarm.push(best); if (best > 12) S.swarmPh[bestPh] = (S.swarmPh[bestPh] || 0) + 1;
       // planes over a carrier: airborne (incl. the stack) within 250
       for (const s of WW.world.ships) if (s.alive && s.type === 'carrier' && !s.isBase) { let o = 0, f = 0; for (const q of live) if (q.nation === s.nation && up(q) && WW.dist(q.x, q.z, s.x, s.z) < CAP_R) { o++; } S.overhead.push(o); }
-      for (const s of WW.world.ships) if (s._deck && s.alive) { S.lqMax.push(s._deck.lq.length); const m = s._deck.mode + (s._deck.lq.length >= 3 ? '+stack' : ''); S.modeT[m] = (S.modeT[m] || 0) + 1; }
+      for (const s of WW.world.ships) if (s._deck && s.alive) {
+        const { lq, mode } = s._deck, m = mode + (lq.length >= 3 ? '+stack' : '');
+        S.lqMax.push(lq.length);
+        S.modeT[m] = (S.modeT[m] || 0) + 1;
+        const hold = lq.filter(p => p.alive && p.deckPh === 'marshal');
+        if (hold.length >= 20) S.visual.crowded++;
+        S.visual.holding += hold.length;
+        for (const p of hold) {
+          let near = 0;
+          for (const q of hold) if (q !== p && WW.dist2(p.x, p.z, q.x, q.z) < 25) near++;
+          if (near >= 2) S.visual.stacked++;
+        }
+      }
       // ships: nearest friendly surface ship in hull lengths, under an air attack (armed raider within 150) or calm
       for (const n of ['USN', 'IJN']) {
         const sh = WW.world.ships.filter(s => s.alive && !s.sinking && !s.isBase && s.nation === n && s.type !== 'submarine' && s.type !== 'battery' && s.type !== 'pt');
@@ -161,7 +201,13 @@ function install() {
   }
   R.flush = function () {
     const raid = []; for (const r of S.raid.values()) raid.push(r);
-    return { harry: WW.intercept ? Object.assign({}, WW.intercept.stats) : null, raid, idle: S.idle, swarm: S.swarm, swarmPh: S.swarmPh, clump: S.clump, pile: S.pile, patt: S.patt, lqMax: S.lqMax, trapGap: S.trapGap, modeT: S.modeT, endStack: WW.world.ships.reduce((n, s) => n + (s._deck ? s._deck.lq.length : 0), 0), armedL: S.armedL, bombers0: S.bombers0, overhead: S.overhead, err: R.err, last: R.last || null };
+    const waves = WW.strike.stats.forms, intel = WW.intel.stats;
+    Object.assign(S.visual, {
+      waves: waves.length, unformed: waves.filter(w => !w.formed).length,
+      misidentified: intel.misid, wrongStrikes: intel.wrongStrikes,
+      waveoffs: WW.airDeck.recovery.waveoffs, bolters: WW.airDeck.recovery.bolters
+    });
+    return { visual: S.visual, harry: WW.intercept ? Object.assign({}, WW.intercept.stats) : null, raid, idle: S.idle, swarm: S.swarm, swarmPh: S.swarmPh, clump: S.clump, pile: S.pile, patt: S.patt, lqMax: S.lqMax, trapGap: S.trapGap, modeT: S.modeT, endStack: WW.world.ships.reduce((n, s) => n + (s._deck ? s._deck.lq.length : 0), 0), armedL: S.armedL, bombers0: S.bombers0, overhead: S.overhead, err: R.err, last: R.last || null };
   };
   return true;
 }
@@ -244,6 +290,13 @@ function report(rounds) {
   say(`trap to trap inside one recovery window with 2+ waiting: p10 ${qs(tg, 0.1)} p50 ${qs(tg, 0.5)} p90 ${qs(tg, 0.9)} s (n ${tg.length}); deck mode (+stack: 3 or more waiting) ${Object.keys(md).sort().map(k => k + ' ' + pc(md[k] / mt)).join(', ')}; still in the stack at the round's end ${(es / rounds.length).toFixed(1)} per round`);
   out.trapGap = { p50: qs(tg, 0.5), p90: qs(tg, 0.9) }; out.deckMode = md; out.endStack = es / rounds.length;
   out.swarm = { p50: qs(sw, 0.5), p90: qs(sw, 0.9), max: qs(sw, 1), over12: sw.filter(v => v > 12).length / sw.length, ph }; out.patt = { p50: qs(pt, 0.5), p90: qs(pt, 0.9), n: pt.length }; out.lq = { p50: qs(lq, 0.5), p90: qs(lq, 0.9), max: qs(lq, 1) };
+  const v = out.visual = {};
+  for (const { rec } of rounds) for (const [key, n] of Object.entries(rec.visual)) v[key] = (v[key] || 0) + n;
+  say(`holding aircraft with two neighbours within 5 u ${v.stacked}/${v.holding} samples, 20+ holding for ${v.crowded} carrier-seconds`);
+  say(`close passes in ${v.approach} approach samples (within 3 u horizontally and 1.5 vertically) with another approach ${v.nearApproach}, with holding traffic ${v.nearHold}`);
+  say(`aerial torpedo releases ${v.releases} (rushed ${v.rushed}, stricken ${v.stricken}), missing fall animation ${v.noFall}`);
+  say(`under half a second low and level ${v.early} (rushed ${v.earlyRushed}, stricken ${v.earlyStricken}, other ${v.early - v.earlyRushed - v.earlyStricken})`);
+  say(`mistaken identifications ${v.misidentified}, strikes sent on bad reports ${v.wrongStrikes}, incomplete formations at departure ${v.unformed}/${v.waves}, wave-offs ${v.waveoffs} (bolters ${v.bolters})`);
   // 4. ship dispersal
   const cu = [], cc = [], pl = { under: 0, underN: 0, calm: 0, calmN: 0 };
   for (const r of rounds) { for (const v of r.rec.clump.under) cu.push(v); for (const v of r.rec.clump.calm) cc.push(v); for (const k in pl) pl[k] += r.rec.pile[k]; }

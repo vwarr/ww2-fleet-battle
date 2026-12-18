@@ -63,7 +63,6 @@ window.WW = window.WW || {};
   const PRESS_AGE = 60;
   const HOME_K = 0.35;     // ... nor into the enemy's home waters (its carrier band: 0.15-0.35 W from its edge)    // a pressing ship with nothing in sight steams for last-known (non-carrier) contacts this old
   const SUB_HELP = 70, SUB_HELP_R = 250; // a DD answers a known sub this close to an ally, from this far away
-  const RAID_R = 300, RAID_CLOSE = 80, RAID_NEAR = 120;   // AA cover: cruisers (and the carrier group's battleship) close to a point this far out on the raid's side of a raided carrier (outside the ring: was 45, inside it)
   const GUIDED = { line: 1, asw: 1, torpedo: 1 }; // roles that keep station on the formation guide (fleet_formation.js)
   const TDIR_T = 20;       // s between crossing-the-T orbit side choices (a battleship turns slowly)
   const BAND = 0.1;        // +-10% of the preferred range: hold a pure broadside there
@@ -73,7 +72,6 @@ window.WW = window.WW || {};
 
   function surfaceAI(ship, dt) {
     const a = ship.ai, st = ship.stats, t = WW.supply && WW.supply.spent(ship) ? null : ship.target; // spent (ammo / fuel): breaks off, guns still answer
-    a.ownWithdraw = true; // cripples: crippleHome below, after everything else
     surfaceRole(ship, dt, a, st, t);
     crippleHome(ship);
   }
@@ -95,8 +93,7 @@ window.WW = window.WW || {};
     }
     a.hunt0 = null;
     const o = WW.fleetCmd ? WW.fleetCmd.order(ship) : null, B = o ? WW.fleetCmd.side(ship.nation) : null;
-    if (aaCover(ship, t, o, B)) { /* steaming to the raided carrier */ }
-    else if (ringHold(o, B)) followStation(ship, o, B); // AA ring escort: holds its ring station and shoots from it
+    if (ringHold(o, B)) followStation(ship, o, B); // AA ring escort: holds its ring station and shoots from it
     else if (t && formHold(ship, t, o, B)) followStation(ship, o, B); // target still out of reach: the formation closes together
     else if (!t || (o && H.unreachable(ship, t)) || homeWaters(ship, t, B)) { // nothing to shoot, a carrier that outruns us
       const pur = B && B.posture === 'pursue' && WW.endgameAI;
@@ -138,19 +135,15 @@ window.WW = window.WW || {};
     if (o.role === 'line' && B.battle && d > prefRange(ship, B, t) * 0.5) return true;
     return d > R * FORM_K;
   }
-  // A carrier's AA-ring escort (doctrine ringR) keeps the ring whatever it is shooting at, while its carrier lives
-  // and the side is not pressing, pursuing or withdrawing (fleet_formation.js; the escort charge is ai_charge.js).
-  // A carrier's guard (fleet_formation.js tagRing: its first one or two escorts) holds the ring (USN) or its loose
-  // station (IJN) in every posture but the pursuit, and in the press only while a raid is on the plot for its carrier
-  // (the press is the late surface fight: held back, the escorts cost it action): the carrier is not left alone under air attack. (A carrier
-  // task force on its own has no guards: fleet_formation.js tagRing.)
+  // One escort stays with each deck. The raid axis already puts the ring
+  // between the carrier and incoming planes. Steering all cruisers to a
+  // separate cover point used to pull them out of neighbouring rings.
   function ringHold(o, B) {
-    if (!(o && B && o.role === 'escort' && o.ringCv && o.ringCv.alive && !o.ringCv.sinking)) return false;
-    if (o.guard && (o.ringR > 0 || o.looseR > 0) && B.posture !== 'pursue' && (B.posture !== 'press' || raided(B, o.ringCv))) return true; // (a pursuit takes every ship; the press too, unless a raid is on the plot for that carrier)
-    return o.ringR > 0 && B.posture !== 'press' && B.posture !== 'pursue' && B.posture !== 'withdraw';
+    if (!o || o.role !== 'escort' || !o.ringCv || !o.ringCv.alive) return false;
+    const raid = B.raidAx && B.raidAx[o.ringCv.id];
+    return o.guard || B.airWar || (raid && raid.raid) ||
+      (o.ringR > 0 && B.posture !== 'press' && B.posture !== 'pursue' && B.posture !== 'withdraw');
   }
-  // an armed raid on the side's plot for this carrier (fleet_formation.js threatAxis: within its RAID_R, held RAID_HOLD s)
-  function raided(B, cv) { const r = B.raidAx && B.raidAx[cv.id]; return !!(r && r.raid); }
   // A carrier's escort hunts a sub only inside ESC_SUB of its carrier (a periscope near the carrier, or the datum of a
   // torpedo at it); a contact farther off is reported and the escort keeps its station (1942 carrier screens did not
   // detach their destroyers to chase a datum; the screen / ASW group does that).
@@ -299,24 +292,6 @@ window.WW = window.WW || {};
     const want = Math.atan2(pz - ship.z, px - ship.x);
     ship.desiredHeading = WW.threat ? WW.threat.bestHeading(ship, want, B.doctrine.risk[ship.type] || 0.5) : want;
   }
-  // AA cover: while the commander reports an air raid on an own carrier, cruisers (and a battleship of the carrier
-  // group) within RAID_R that have nothing in gun range close on the carrier's AA umbrella.
-  function aaCover(ship, t, o, B) {
-    const R = B && B.airRaid, cv = R && R.carrier;
-    if (!cv || !cv.alive || ship.type === 'destroyer' || (ship.type === 'battleship' && !(o && o.group === 'carrier'))) return false;
-    if (o && GUIDED[o.role]) return false;   // a line ship stays in the line (it steamed to the carrier and back with each raid: Fable F14)
-    const d = WW.dist(ship.x, ship.z, cv.x, cv.z);
-    if (d > (o && o.group === 'carrier' ? RAID_R : RAID_NEAR)) return false;
-    if (t && WW.dist(ship.x, ship.z, t.x, t.z) <= ship.stats.guns[0].range) return false;
-    // the cover point: RAID_CLOSE out from the carrier on the raid's side (fleet_formation.js threatAxis), outside its ring
-    const th = WW.formation && WW.formation.threatAxis ? WW.formation.threatAxis(B, cv) : Math.atan2(ship.z - cv.z, ship.x - cv.x);
-    const px = cv.x + Math.cos(th) * RAID_CLOSE, pz = cv.z + Math.sin(th) * RAID_CLOSE, dp = WW.dist(ship.x, ship.z, px, pz);
-    if (dp < 20) return false;                                       // there: manoeuvre and shoot on its own
-    ship.throttle = dp > 60 ? 1 : 0.7;
-    const want = Math.atan2(pz - ship.z, px - ship.x);
-    ship.desiredHeading = WW.threat ? WW.threat.bestHeading(ship, want, B.doctrine.risk[ship.type] || 0.5) : want;
-    return true;
-  }
   // the commander's ASW screen (and a carrier escort) hunts subs out to twice SUB_HUNT
   function aswRole(ship) { const o = WW.fleetCmd && WW.fleetCmd.order(ship); return !!o && (o.role === 'asw' || o.role === 'escort'); }
   function subNearAlly(ship, a) {
@@ -374,7 +349,7 @@ window.WW = window.WW || {};
   const SWEEP = 1.1;
   function crippleHome(ship) {
     const crip = WW.fleetGroups ? WW.fleetGroups.CRIP : 0.35, a = ship.ai, now = WW.time.now;
-    if (ship.hp >= crip * ship.maxHp) return false;
+    if (ship.hp >= crip * ship.maxHp && !(WW.supply && WW.supply.spent(ship))) return false;
     let ax = 0, az = 0, n = 0;
     if (WW.intel) for (const c of WW.intel.enemyShips(ship.nation)) {
       const u = c.unit;

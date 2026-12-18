@@ -3,25 +3,8 @@
 // Registers WW.shipAI.roles.carrier and WW.shipAI.pickStrikeTarget (used by aircraft.js / air_strikes.js).
 window.WW = window.WW || {};
 (function () {
-  const STRIKE_PRIO = { carrier: 250, battleship: 180, cruiser: 80, destroyer: 20, submarine: 0, pt: -20 };
   const H = WW.shipAI.h, blend = H.blend;
   const wrecked = s => !!(WW.shipDeck && WW.shipDeck.wrecked(s));   // the flight deck out for good (ship_deck.js)
-
-  // Strikes go only after what the side knows: a fresh contact, or one seen in the last STRIKE_AGE s (at a penalty).
-  // ship may be a bare { x, z, nation } (air_strikes.js wave guide) or a Plane.
-  const STRIKE_AGE = 45;
-  function pickStrikeTarget(ship) {
-    if (!WW.intel) return null;
-    let best = null, bs = 1e9;
-    const now = WW.time.now;
-    for (const c of WW.intel.enemyShips(ship.nation, { fresh: STRIKE_AGE })) {
-      const o = c.unit;
-      if (!o || !o.alive || o.submerged || WW.intel.typeOf(c) === 'pt') continue;   // no bombs or torpedoes for a PT boat (air_ops.js pickTarget)
-      const s = WW.dist(ship.x, ship.z, c.x, c.z) - (WW.shipDeck && WW.shipDeck.knownWrecked(ship.nation, o) ? STRIKE_PRIO.battleship : STRIKE_PRIO[o.type] || 0) + (now - c.seenAt) * 2;   // a wrecked deck: a heavy hull to finish, no air threat
-      if (s < bs) { bs = s; best = o; }
-    }
-    return best;
-  }
 
   // Movement: the carrier never charges. It keeps its commander station (behind the main body, ring of escorts
   // around it), runs from any known gun ship inside 1.5x that ship's gun reach (+ margin), turns into the wind for
@@ -33,7 +16,7 @@ window.WW = window.WW || {};
   const PI = Math.PI, CV_ORBIT = 90, WIND_RUN = 220, PT_NEAR = 80, DD_FLEE = 1.2, DD_MIN = 160; // the on-station circle's radius (~3.5 carrier lengths)
   // FLEE_AGE: a contact older than this is a ghost (to GHOST_AGE): kept off the bow, not run from; the carrier ran from 90 s
   // old reports with flight ops blocked (Fable F25)
-  const URGENT_D = 170, RUN_D = 140, FLEE_K = 1.5, FLEE_PAD = 50, FLEE_MIN = 210, FLEE_AGE = 25, GHOST_AGE = 90, WIND_SAFE = 320, CONE_PAD = 150, CONE = 1.4, EDGE_BAND = 160; // CONE: half-angle (80 deg) kept clear around a threat's bearing // a destroyer (fast) is run from as soon as it is seen
+  const URGENT_D = 170, FLEE_K = 1.5, FLEE_PAD = 50, FLEE_MIN = 210, FLEE_AGE = 25, GHOST_AGE = 90, WIND_SAFE = 320, CONE_PAD = 150, CONE = 1.4, EDGE_BAND = 160; // CONE: half-angle (80 deg) kept clear around a threat's bearing // a destroyer (fast) is run from as soon as it is seen
   // Summed repulsion from every known gun ship inside its flee radius (weight (1 - d / radius)^2): the heading
   // away from all of them, or null when none is close.
   const cone = []; // bearings of known gun ships the carrier must not head toward (filled by fleeFrom)
@@ -61,35 +44,36 @@ window.WW = window.WW || {};
     }
     return n ? Math.atan2(z, x) : null;
   }
+  // Near an edge, favour a course along it that keeps the threat astern.
+  function escapeCourse(ship, fl) {
+    const a = ship.ai, field = WW.threat;
+    if (!field || a.thrT !== WW.time.now) return fl;
+    const ahead = (h, margin) => field.edge(ship.x + Math.cos(h) * 60, ship.z + Math.sin(h) * 60, margin);
+    if (!field.edge(ship.x, ship.z) && !(a.thrD < URGENT_D && ahead(fl, 90) > 0)) return fl;
+    let want = fl, best = -Infinity;
+    for (const off of [0, 0.6, -0.6, 1.2, -1.2, 1.8, -1.8]) {
+      const h = fl + off, score = -Math.cos(WW.angleDiff(h, a.thrB)) - 2 * ahead(h);
+      if (score > best) { best = score; want = h; }
+    }
+    return want;
+  }
   function carrierAI(ship, dt) {
-    const a = ship.ai, o = WW.fleetCmd ? WW.fleetCmd.order(ship) : null, B = o ? WW.fleetCmd.side(ship.nation) : null, wr = wrecked(ship);
-    a.ownWithdraw = true;
-    if (wr) a.withdrawing = true;
+    const a = ship.ai, o = WW.fleetCmd.order(ship), B = WW.fleetCmd.side(ship.nation), wr = wrecked(ship);
+    const retiring = wr || (o && o.role === 'withdraw');
+    if (retiring) a.withdrawing = true;
     const fl = fleeFrom(ship);
     let want, calm = false;
-    if (fl !== null) { want = fl; ship.throttle = 1; } // run from every known gun ship close by
-    // Pinned on a map edge (a night pursuit runs carriers into their home corner): run along the edge, the way that
-    // keeps the nearest known gun ship farthest astern, rather than let the edge turn the bow toward it (also, with
-    // a gun ship already close, when the run away would end on an edge within ~60: take the way with room).
-    const near = fl !== null && WW.threat && a.thrT === WW.time.now;
-    if (near && (WW.threat.edge(ship.x, ship.z) > 0 || (a.thrD < URGENT_D && WW.threat.edge(ship.x + Math.cos(fl) * 60, ship.z + Math.sin(fl) * 60, 90) > 0))) {
-      let bs = -1e9;
-      for (const off of [0, 0.6, -0.6, 1.2, -1.2, 1.8, -1.8]) {
-        const h = fl + off, e = WW.threat.edge(ship.x + Math.cos(h) * 60, ship.z + Math.sin(h) * 60), sc = -Math.cos(WW.angleDiff(h, a.thrB)) - 2 * e;
-        if (sc > bs) { bs = sc; want = h; }
-      }
-    }
-    // With one inside RUN_D, the run away comes first (station keeping, which cvSafe already slides clear of known gun
-    // ships, used to override it: a carrier kept its station while a destroyer closed on it in the dark)
-    else if (near && a.thrD < RUN_D) { /* want = fl */ }
-    else if (wr && WW.endgame) { // home: for her edge at about her own z (ai_endgame.js retreat)
+    if (fl !== null) {
+      want = escapeCourse(ship, fl);
+      ship.throttle = 1;
+    } else if (retiring && WW.endgame) {
       const hx = WW.endgame.homeX(ship.nation), tz = WW.clamp(ship.z, 150, WW.cfg.MAP_H - 150);
       want = Math.atan2((tz - ship.z) * 0.5, hx - ship.x); ship.throttle = 1;
     } else if (o) {
       // On station the carrier steams a wide, slow circle round it (CV_ORBIT): its operating area. It used to turn
       // a tight circle on the spot (heading + 0.25 rad), and its ring escorts circled with it (sanity S8c).
       const d = WW.dist(ship.x, ship.z, o.sx, o.sz);
-      if (d > CV_ORBIT + 40) { want = Math.atan2(o.sz - ship.z, o.sx - ship.x) + (B && B.zig || 0); ship.throttle = WW.clamp(d / 80, 0.5, 1); } // zigzag on passage (fleet_formation.js)
+      if (d > CV_ORBIT + 40) { want = Math.atan2(o.sz - ship.z, o.sx - ship.x) + (B.zig || 0); ship.throttle = 1; }
       else {
         const r = Math.atan2(ship.z - o.sz, ship.x - o.sx);
         want = d < CV_ORBIT * 0.5 ? (a.cvOrbH !== undefined ? a.cvOrbH : (a.cvOrbH = ship.heading)) // near the middle: hold the course out
@@ -104,7 +88,7 @@ window.WW = window.WW || {};
     // Hunted (a known gun ship close), the carrier makes for the nearest rain squall: cover from eyes and planes (weather.js)
     if (WW.weather && fl !== null) {
       const sh = WW.weather.shelter(ship.x, ship.z, 220, 25), bs = sh ? Math.atan2(sh.z - ship.z, sh.x - ship.x) : 0;
-      let ok = !!sh && (fl === null || Math.abs(WW.angleDiff(fl, bs)) < 1.2);          // only a squall that lies away from the threat
+      let ok = !!sh && Math.abs(WW.angleDiff(fl, bs)) < 1.2;          // only a squall that lies away from the threat
       for (let i = 0; ok && i < cone.length; i++) if (Math.abs(WW.angleDiff(cone[i], bs)) < CONE) ok = false;
       if (ok && WW.dist(ship.x, ship.z, sh.x, sh.z) > 20) { ship.desiredHeading = blend(ship.desiredHeading, ship, sh.x, sh.z, 0.4); WW.weather.stats.shelter = (WW.weather.stats.shelter || 0) + dt; }
     }
@@ -116,7 +100,7 @@ window.WW = window.WW || {};
     const D = ship._deck, ops = !!(D && (D.mode !== 'idle' || D.launchers.length || D.lq.length));
     const onStation = !o || WW.dist(ship.x, ship.z, o.sx, o.sz) < (a.windOn ? WIND_RUN : 120), wary = WW.time.now - (a.cvWary || -1e9) < 10; // a gun ship known within WIND_SAFE
     a.windOn = false;
-    if (WW.airDeck && !wr && fl === null && !wary && here < 1 && onStation && !(WW.threat && WW.threat.edge(ship.x, ship.z) > 0)) { WW.airDeck.steer(ship, false); a.windOn = ops; }
+    if (WW.airDeck && !retiring && fl === null && !wary && here < 1 && onStation && !(WW.threat && WW.threat.edge(ship.x, ship.z) > 0)) { WW.airDeck.steer(ship, false); a.windOn = ops; }
     // An enemy ship closing inside ~90 units: turn away from it (allies are spaced by ships.js SPACE).
     const n = a.near;
     if (n && n.alive && n.nation !== ship.nation && WW.dist(ship.x, ship.z, n.x, n.z) < 90) {
@@ -126,12 +110,12 @@ window.WW = window.WW || {};
     // Helm hysteresis: a big change of course (> 0.3 rad) is taken at most every 2 s; small ones pass (a hard
     // swing back and forth slows the ship to 60%, and a slowed carrier can be run down).
     const now = WW.time.now;
-    if (a.cvH === undefined || now - a.cvHT >= 2) { a.cvH = ship.desiredHeading; a.cvHT = now; }
+    if (fl !== null || a.cvH === undefined || now - a.cvHT >= 2) { a.cvH = ship.desiredHeading; a.cvHT = now; }
     else if (Math.abs(WW.angleDiff(a.cvH, ship.desiredHeading)) >= 0.3) ship.desiredHeading = a.cvH;
     // Then the safest heading: no known danger (risk 0), a wide edge band (room to run), and never within CONE of
     // the bearing of a known gun ship inside 1.5x its reach + CONE_PAD (into the wind and station keeping included).
     if (WW.threat) ship.desiredHeading = WW.threat.bestHeading(ship, ship.desiredHeading, B ? B.doctrine.risk.carrier : 0,
-      { look: 80, k: calm ? 2 : 4, edge: wr ? 25 : EDGE_BAND, avoid: cone, cone: CONE });   // going home: the edge is where she is bound
+      { look: 80, k: calm ? 2 : 4, edge: retiring ? 25 : EDGE_BAND, avoid: cone, cone: CONE });   // going home: the edge is where she is bound
     ship.navAvoid = cone.slice(); ship.navAvoidT = now; // ships_nav planNav: no detour toward them either
     // Coming about while pointed at a known gun ship: back the engines (a slow carrier turning away is not charging);
     // with one already close (URGENT_D) keep way on instead: a crawling carrier hardly turns, and is run down in the dark.
@@ -145,77 +129,15 @@ window.WW = window.WW || {};
       if (Math.sign(tb) === Math.sign(dd) && Math.abs(tb) < Math.abs(dd)) ship.desiredHeading = ship.heading - Math.sign(dd) * 1.5;
     }
     if (!WW.air || !ship.hangar || wr) return;
-    airOps(ship, dt);
-  }
-
-  // CAP: how many fighters the carrier wants over itself. A standing CAP of elements (USN 2-plane sections, IJN
-  // 3-plane shotai), one per 9 fighters of the air group (a full 1942 group: 3 sections / 2 shotai, 6 fighters), twice
-  // that once an enemy carrier is known (its strike is coming), three times (at least 4) when enemy planes are detected inside 350 (USN carrier radar reaches 400, intel.js
-  // SEE_PLANE_NATION; IJN lookouts see ~170, so the IJN scrambles later). air_boss.js keeps it relieved by elements.
-  // One section only once the enemy air group is spent, or as the light fails; none in the last CAP_DARK s of light.
-  const CAP_DUSK = 120, CAP_DARK = 45;   // s of light left: the CAP down to one section, then all down
-  function capWanted(ship) {
-    let near = 0;
-    if (WW.intel) for (const c of WW.intel.enemyPlanes(ship.nation)) if (c.unit && c.unit.kind !== 'scout' && c.unit.kind !== 'flyingboat' && WW.dist(ship.x, ship.z, c.x, c.z) < 350) near++;
-    const elem = ship.nation === 'IJN' ? 3 : 2, F = ship.wingF || (ship.hangar ? ship.hangar.fighter : 0), base = elem * Math.max(1, Math.round(F / 9));
-    if (near) return F >= 14 ? base * 3 : 4;   // a raid on the plot: everything that can fly (Santa Cruz: 38 Wildcats over two carriers)
-    // the light failing (daylight.js lightLeft): the CAP comes down to one section, then lands before dark
-    const LL = WW.dayNight && WW.dayNight.lightLeft ? WW.dayNight.lightLeft() : Infinity;
-    if (LL < CAP_DARK) return 0;
-    if (LL < CAP_DUSK) return elem;
-    // the enemy air group spent (air_staff.js airSpent: none seen for a minute, its carriers bare or crippled): one
-    // standing section against a straggler or a shadower, the rest land
-    if (!ship.isBase && WW.staff && WW.staff.airSpent && WW.staff.airSpent(ship.nation)) return elem;
-    // an enemy carrier on the plot: its counterstrike is coming, so the standing CAP doubles (Midway, Santa Cruz)
-    if (F >= 14 && WW.airBoss && WW.airBoss.cvContact && WW.airBoss.cvContact(ship.nation, ship.x, ship.z)) return base * 2;
-    return base;
-  }
-  // The strike decision: the commander's order for this carrier (WW.fleetCmd.strikeOrder), else the local pick.
-  function strikeTarget(ship) {
-    if (WW.fleetCmd && WW.fleetCmd.side(ship.nation)) { const so = WW.fleetCmd.strikeOrder(ship); return so && !so.hold ? so.target : null; }
-    return pickStrikeTarget(ship);
-  }
-
-  // CAP queue, strike waves and launches.
-  function airOps(ship, dt) {
-    if (WW.airOps && WW.airOps.plan) return WW.airOps.plan(ship, dt); // air boss (air_ops.js); below: the fallback
-    const a = ship.ai, hg = ship.hangar;
-    // CAP when enemy planes come near.
-    a.capT -= dt;
-    if (a.capT <= 0) {
-      a.capT = 3;
-      let cap = 0; for (const p of WW.world.planes) if (p.alive && p.carrier === ship && p.kind === 'fighter' && !p.target) cap++;
-      if (cap < WW.shipAI.capWanted(ship) && hg.fighter > 0 && !a.queue.some(q => q.kind === 'fighter' && !q.target)) a.queue.unshift({ kind: 'fighter', target: null });
-    }
-    // Strike waves.
-    a.strikeT -= dt;
-    if (a.strikeT <= 0 && a.queue.length === 0) {
-      const doc = WW.fleetCmd && WW.fleetCmd.doctrine(ship.nation);
-      a.strikeT = WW.randRange(35, 55) * (doc ? 1.25 - 0.5 * doc.carrier : 1); // carrier emphasis: strike tempo
-      const tgt = strikeTarget(ship);
-      if (tgt && hg.dive + hg.torpedo > 0) {
-        const esc = Math.min(Math.max(0, hg.fighter - 2), 3);
-        for (let i = 0; i < esc; i++) a.queue.push({ kind: 'fighter', target: tgt });
-        const n = Math.max(hg.dive, hg.torpedo);
-        for (let i = 0; i < n; i++) {
-          if (i < hg.dive) a.queue.push({ kind: 'dive', target: tgt });
-          if (i < hg.torpedo) a.queue.push({ kind: 'torpedo', target: tgt });
-        }
-        if (WW.strike) WW.strike.newWave(ship, tgt, a.queue); // air_strikes.js: form up before departing
-      }
-    }
-    a.launchT -= dt;
-    if (a.queue.length && a.launchT <= 0 && !ship.deckOut) {
-      const q = a.queue.shift();
-      let tgt = q.target;
-      if (tgt && (!tgt.alive || tgt.submerged)) tgt = pickStrikeTarget(ship);
-      if (q.target && !tgt) return;
-      if (WW.air.launch(ship, q.kind, tgt)) a.launchT = 1.5;
-    }
+    WW.airOps.plan(ship, dt);
   }
 
   WW.shipAI.roles.carrier = carrierAI;
-  WW.shipAI.pickStrikeTarget = pickStrikeTarget;
-  WW.shipAI.capWanted = capWanted;
-  WW.shipAI.strikeTarget = strikeTarget;
+  // Legacy callers use the same order and local diversion rules as the air boss.
+  WW.shipAI.pickStrikeTarget = from => WW.airOps ? WW.airOps.pickTarget(from) : null;
+  WW.shipAI.strikeTarget = cv => {
+    const order = WW.fleetCmd.strikeOrder(cv);
+    return order && !order.hold ? order.target : null;
+  };
+  WW.shipAI.capWanted = cv => WW.airOps.capWanted(cv);
 })();

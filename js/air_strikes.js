@@ -24,54 +24,66 @@ window.WW = window.WW || {};
   // waits until the last one has left (air_boss.js), so no plane is orphaned. Form-up time comes out of the fuel.
   const JOINT_WAIT = 20, SQ_KINDS = ['torpedo', 'dive'], FORMED_K = 0.8, SLOT_TOL = 14, LAUNCH_DT = 2.0, STALE = 60, SQ_MIN = 3, FORM_TOL = 1.5, RDV_V = 0.75, RDV_N = 12;
   const ST = { forms: [] }; // { nation, first, mode, formT, formed, n } per wave at departure
-  function mk(carrier, target, mode, first) {
-    return { carrier, target, nation: carrier.nation, pend: { fighter: 0, dive: 0, torpedo: 0 }, pendN: 0, n0: 0, mode, first,
+  function load(carrier, target, mode, first, queue, reserve) {
+    const pend = { fighter: 0, dive: 0, torpedo: 0 };
+    for (const q of queue) pend[q.kind]++;
+    const w = { carrier, target, nation: carrier.nation, pend, pendN: queue.length, n0: queue.length, mode, first, reserve: !!reserve,
+      report: WW.intel.known(carrier.nation, target),
       members: [], t0: WW.time.now, t1: -1, lt: WW.time.now, go: false, done: false, frac: 0, why: null,
       v: carrier.nation === 'IJN' ? 25 : 22,   // guide speed (PLANE_REVIEW 3.3: the strike clock ~1.15x the ship clock)
       ang: WW.rand() * PI * 2, dir: WW.rand() < 0.5 ? -1 : 1, x: carrier.x, z: carrier.z, h: 0, dT: 1e9 };
+    waves.push(w);
+    return w;
   }
   // carrierAI hook: a strike was queued; count its planes so the wave(s) know who to wait for.
   function newWave(carrier, target, queue, opts) {
+    const mine = queue.filter(q => q.target === target && !q.wave && !q.alert);
+    if (!mine.length) return null;
     const d = WW.fleetCmd && WW.fleetCmd.doctrine ? WW.fleetCmd.doctrine(carrier.nation) : null, a = carrier.ai || {};
     const first = !a.struck, mode = !d ? 'group' : first ? (d.jointStrike && !carrier.isBase ? 'joint' : 'group') : d.followUp || 'group'; // the island base is not part of the carrier force's joint strike
     a.struck = true;
     for (let i = waves.length - 1; i >= 0; i--) if (waves[i].done) waves.splice(i, 1); // finished waves only: a live one keeps its planes
-    const out = [], mine = q => q.target === target && !q.wave;
-    if (mode === 'squadron') { // one wave per bomber squadron; fighters escort the torpedo squadron (else the dive bombers)
-      const n = { fighter: 0, dive: 0, torpedo: 0 };
-      for (const q of queue) if (mine(q) && n[q.kind] !== undefined) n[q.kind]++;
-      const split = SQ_KINDS.every(k => n[k] >= SQ_MIN);   // a squadron of fewer than SQ_MIN goes with the other: one wave
-      for (const k of SQ_KINDS) {
-        if (!n[k] || !split) continue;
-        const w = mk(carrier, target, mode, first); w.pend[k] = n[k]; w.pendN = n[k];
-        if (!out.length && n.fighter) { w.pend.fighter = n.fighter; w.pendN += n.fighter; }
-        out.push(w);
-      }
-    }
-    if (!out.length) {
-      const w = mk(carrier, target, mode, first);
-      for (const q of queue) if (mine(q) && w.pend[q.kind] !== undefined) { w.pend[q.kind]++; w.pendN++; }
-      out.push(w);
-    }
-    for (const q of queue) if (mine(q)) q.wave = true;   // these queue entries belong to this strike
-    for (const w of out) { w.n0 = w.pendN; if (opts && opts.reserve) w.reserve = true; waves.push(w); }
+    for (const q of mine) q.wave = true;
+    // Small squadrons fly together. If they split, the escorts ride with the torpedo squadron.
+    const split = mode === 'squadron' && SQ_KINDS.every(k => mine.filter(q => q.kind === k).length >= SQ_MIN);
+    const lead = load(carrier, target, mode, first, split ? mine.filter(q => q.kind !== 'dive') : mine, opts?.reserve);
+    if (split) load(carrier, target, mode, first, mine.filter(q => q.kind === 'dive'), opts?.reserve);
     if (mode === 'joint') for (const s of WW.world.ships) // Kido Butai: the other carriers spot their first deck loads now
       if (s !== carrier && s.alive && s.hangar && !s.isBase && s.nation === carrier.nation && s.ai && !s.ai.struck && s.ai.strikeT > 2) s.ai.strikeT = 2;
-    return out[0];
+    return lead;
+  }
+  // Include a load still on deck. Two carriers may read the same sighting
+  // and both make their launch decision in a single simulation step.
+  function pending(w) {
+    return !w.go && !w.done && w.carrier.alive &&
+      ((w.pendN > 0 && WW.time.now - w.t0 <= STALE) || w.members.some(inForm));
+  }
+  function committed(nation, target) {
+    return waves.some(w => w.nation === nation && w.target === target && !w.done &&
+      (pending(w) || w.members.some(p => p.alive && p.ordnance && p.target === target &&
+        (p.state === 'transit' || p.state === 'attack'))));
   }
   // A wave of this carrier still on deck or forming over it (air_boss.js: no new strike until it has gone).
   // A wave that never got a plane up in STALE s (deck fire, the queue lost, no target) is dropped.
   function forming(carrier) {
-    const now = WW.time.now;
     let f = false;
     for (const w of waves) {
       if (w.carrier !== carrier || w.go || w.done) continue;
-      if (w.t1 < 0 && now - w.t0 > STALE) { w.done = true; continue; }
-      f = true;
+      if (pending(w)) f = true;
+      else w.done = true; // a lost or recalled first flight cannot release the deck itself
     }
     return f;
   }
   function depart(w, now) {
+    // A recovery or a deck closure may have split the group. Only count
+    // actual aircraft still waiting, never cancelled orders or losses.
+    const c = w.carrier;
+    if (!c.isBase && c.alive && c._deck && w.pend.dive + w.pend.torpedo >= 2) {
+      const rest = c.ai.queue.filter(q => q.wave && w.pend[q.kind]);
+      for (const p of c._deck.launchers) if (p.alive && p.state === 'takeoff' && p.target && !p.alert && w.pend[p.kind]) rest.push(p);
+      if (rest.filter(q => q.kind !== 'fighter').length >= 2) load(c, w.target, 'deckload', false, rest, w.reserve);
+    }
+    if (!w.members.some(p => p.kind !== 'fighter' && p.ordnance && inForm(p))) { w.done = true; return; }
     w.go = true; w.goT = now;
     const formT = w.t1 >= 0 ? now - w.t1 : 0, formed = w.why === 'formed';
     let n = 0; for (const p of w.members) if (p.alive) n++;
@@ -79,11 +91,12 @@ window.WW = window.WW || {};
     if (WW.airBoss && !w.carrier.isBase) WW.airBoss.departed(w);   // the next strike's clock starts now
     if (WW.emit) WW.emit('waveGo', { carrier: w.carrier, nation: w.nation, first: w.first, mode: w.mode, formT, formed, reserve: !!w.reserve, target: w.target });
   }
-  // Ready to leave the carrier: all up and formed, or the timeout for a load this size ran out.
-  function ready(w, now) {
-    const up = w.t1 >= 0, wait = LAUNCH_DT * Math.max(4, w.n0) + 22;
-    if (up && w.pendN <= 0 && w.fracF >= FORMED_K) { w.why = 'formed'; return true; }
-    if ((up && now - w.t1 > wait) || now - w.t0 > wait + 25) { w.why = 'timer'; return true; }
+  // Ready to leave the carrier: formed, split by a recovery, or out of time.
+  function ready(w, now, split) {
+    // Waiting for the deck to change over cannot use up time in the air.
+    if (w.t1 < 0) return false;
+    if ((w.pendN <= 0 || split) && w.fracF >= FORMED_K) { w.why = split ? 'window' : 'formed'; return true; }
+    if (now - w.t1 > LAUNCH_DT * Math.max(4, w.n0) + 22) { w.why = 'timer'; return true; }
     return false;
   }
   // First call from a launched plane once airborne: join this carrier's forming wave if a slot is pending.
@@ -116,11 +129,17 @@ window.WW = window.WW || {};
     w.frac = tot ? inS / tot : 0;
     w.fracF = tot ? inF / tot : 0;   // in the form-up turn the outer and trailing slots swing wide: a looser test
     w.nDive = n.dive;
-    if (!n.fighter && !n.dive && !n.torpedo && w.t1 >= 0) { w.done = true; return; }
+    if (!tot && w.t1 >= 0) { w.done = true; return; }
     if (!w.go) { // orbit over the carrier while the deck launches the rest of the load (wider for a bigger load)
       if (WW.airBoss) WW.airBoss.formTarget(w);                // a carrier sighted while forming: the strike goes for it
       const R = FORM_R + Math.min(10, w.n0 * 0.3), v = w.v || GUIDE_V, t = w.target;
-      if ((w.n0 >= RDV_N || c.isBase) && w.t1 >= 0 && w.pendN <= 0 && t && t.alive) { // a big load all up: a running rendezvous, rolled out on the course out at RDV_V (the trailing slots close up on a straight leg)
+      // When the deck switches to landings, let the last plane off the bow
+      // join before counting. A formed group can leave a pair or more for
+      // the next launch window. Recalled escorts don't delay the bombers.
+      const waiting = w.pend.dive + w.pend.torpedo, up = n.dive + n.torpedo;
+      const split = waiting >= 2 && up >= FORMED_K * (up + waiting) &&
+        c._deck?.mode === 'recover' && now > c._deck.modeT;
+      if ((w.n0 >= RDV_N || c.isBase) && w.t1 >= 0 && (w.pendN <= 0 || split) && t && t.alive) { // running rendezvous on the outbound course
         const k = aimAt(w, t), want = Math.atan2(k.z - w.z, k.x - w.x);
         w.h += WW.clamp(WW.angleDiff(w.h, want), -0.3 * dt, 0.3 * dt);
         w.x += Math.cos(w.h) * v * RDV_V * dt; w.z += Math.sin(w.h) * v * RDV_V * dt;
@@ -133,26 +152,32 @@ window.WW = window.WW || {};
         w.ang += (v * 0.85 / R) * dt * w.dir;
         w.x = ox + Math.cos(w.ang) * R; w.z = oz + Math.sin(w.ang) * R; w.h = w.ang + w.dir * PI / 2;
       }
-      w.ok = ready(w, now);
-      if (w.mode !== 'joint') { if (w.ok) depart(w, now); return; }
-      // joint: every first deck load of the side forming now is ready (or the joint wait ran out): all go together
-      const J = waves.filter(q => q.mode === 'joint' && q.nation === w.nation && !q.go && !q.done);
-      if (J.indexOf(w) < 0) J.push(w);
-      let t0 = 1e9, nMax = 4; for (const q of J) { t0 = Math.min(t0, q.t0); nMax = Math.max(nMax, q.n0); }
-      if (J.every(q => q.ok) || now - t0 > LAUNCH_DT * nMax + 40 + JOINT_WAIT) {
-        const lead = J.reduce((a, q) => (q.carrier.id < a.carrier.id ? q : a), J[0]);
-        J.forEach((q, i) => { q.lead = q === lead ? null : lead; q.slot = i; if (!q.ok) q.why = 'timer'; depart(q, now); });
-      }
+      if (!w.readyAt && ready(w, now, split)) w.readyAt = now;
+      if (!w.readyAt) return;
+      if (w.mode !== 'joint') return depart(w, now);
+      // The first group ready waits briefly for the others. Late decks can
+      // still send their own flights. Never dispatch an empty formation.
+      const joint = waves.filter(q => q.mode === 'joint' && q.nation === w.nation && !q.go && !q.done);
+      if (now - w.readyAt < JOINT_WAIT && joint.some(q => !q.readyAt)) return;
+      const flying = joint.filter(q => q.readyAt && q.members.some(inForm)).sort((a, b) => a.carrier.id - b.carrier.id);
+      flying.forEach((q, i) => { q.lead = i ? flying[0] : null; q.slot = i; depart(q, now); });
       return;
     }
-    if (w.lead && !w.lead.done && w.lead.go && w.lead.target === w.target && w.lead.dT > 160) { // joint strike: fly on the lead's wave
-      const L = w.lead, c2 = Math.cos(L.h), s2 = Math.sin(L.h), sd = (w.slot & 1 ? 1 : -1) * (35 + 15 * (w.slot >> 1));
-      w.x += WW.clamp(L.x - c2 * 20 - s2 * sd - w.x, -gv(w) * 1.3 * dt, gv(w) * 1.3 * dt);
-      w.z += WW.clamp(L.z - s2 * 20 + c2 * sd - w.z, -gv(w) * 1.3 * dt, gv(w) * 1.3 * dt);
-      w.h = L.h; w.dT = L.dT;
+    // Joint loads cruise abreast on a common leg. Keep the guide's speed
+    // bounded even diagonally. Each load makes its own final approach.
+    if (w.lead && !w.lead.done && w.lead.target === w.target && w.lead.dT > TIGHT_D &&
+        w.target.alive && w.lead.members.some(inForm)) {
+      const L = w.lead, c2 = Math.cos(L.h), s2 = Math.sin(L.h);
+      const sd = (w.slot & 1 ? 1 : -1) * 70 * Math.ceil(w.slot / 2);
+      const dx = L.x - c2 * 20 - s2 * sd - w.x, dz = L.z - s2 * 20 + c2 * sd - w.z;
+      const step = Math.min(1, gv(w) * 1.3 * dt / Math.max(1, Math.hypot(dx, dz)));
+      w.x += dx * step; w.z += dz * step; w.h = L.h;
+      const k = aimAt(w, w.target);
+      w.dT = WW.dist(w.x, w.z, k.x, k.z);
       if (WW.cag) WW.cag.waveTick(w);
       return;
     }
+    w.lead = null;
     let t = w.target;
     if (WW.cag) t = WW.cag.waveTick(w);                        // strike leader: redirect, handover (air_cag.js)
     if (w.done) return;                                        // broke off (air_staff.js)
@@ -162,18 +187,21 @@ window.WW = window.WW || {};
     let want = Math.atan2(k.z - w.z, k.x - w.x);
     const g = WW.staff ? WW.staff.steer(w, k, t) : null;       // the plotted route: dogleg, initial point (air_staff.js)
     if (g) want = Math.atan2(g.z - w.z, g.x - w.x);
-    if (WW.cag) want = WW.cag.detour(w, want, t);              // and round the AA umbrella of escorts it meets on the way
+    if (WW.cag) want = WW.cag.detour(w, want, k);
     w.h += WW.clamp(WW.angleDiff(w.h, want), -0.3 * dt, 0.3 * dt);
     w.x += Math.cos(w.h) * gv(w) * dt; w.z += Math.sin(w.h) * gv(w) * dt;
     w.dT = WW.dist(w.x, w.z, k.x, k.z);
   }
-  // The strike navigates on the side's plot: the last report, run on at its course and speed for up to DR_MAX s
-  // (dead reckoning: a carrier reported an hour ago is not where it was seen). In sight, the target itself.
+  // Remember the last report even after it expires from the fleet plot.
+  // Only a charted island has a fixed, known position.
   const DR_MAX = 45, AIM = { x: 0, z: 0 };
   function aimAt(w, t) {
-    const c = WW.intel && WW.intel.known(w.nation, t);
-    if (!c) return t;
-    const age = Math.min(DR_MAX, Math.max(0, WW.time.now - c.seenAt));
+    if (t.isBase) return t;
+    const c = WW.intel.known(w.nation, t) || w.report;
+    if (!c || c.unit !== t) return w;
+    w.report = c;
+    // Search back along the track if the ship isn't at the projected fix.
+    const age = w.searchAt == null ? Math.min(DR_MAX, Math.max(0, WW.time.now - c.seenAt)) : 0;
     AIM.x = c.x + Math.cos(c.heading || 0) * (c.speed || 0) * age; AIM.z = c.z + Math.sin(c.heading || 0) * (c.speed || 0) * age;
     return AIM;
   }
@@ -215,8 +243,15 @@ window.WW = window.WW || {};
     const w = pl.wave;
     if (!w || pl.sk !== 'form') return false;
     tick(w);
-    const brk = pl.kind === 'dive' ? (S.wheelR ? S.wheelR(pl.pt) : 30) + 60 : pl.kind === 'torpedo' ? (S.SET_R || 140) + (S.vtBreak ? S.vtBreak(pl, w) : 40) : 60;   // under fire the torpedo planes break off further out (air_attack.js)
-    if (w.done || (w.go && w.dT < brk)) { pl.sk = 'atk'; return false; }
+    if (w.done) {
+      pl.sk = null; pl.target = null; pl.state = 'return';
+      return true;
+    }
+    if (w.go && w.sighted) {
+      const brk = pl.kind === 'dive' ? S.wheelR(pl.pt) + 60 :
+        pl.kind === 'torpedo' ? S.SET_R + S.vtBreak(pl, w) : 60;
+      if (w.dT < brk) { pl.sk = 'atk'; return false; }
+    }
     // an escort whose strike has no bombers left (shot down, or gone home) has nothing to escort: it leaves the formation
     if (pl.kind === 'fighter' && w.go && !w.members.some(b => b.alive && b.kind !== 'fighter' && b.ordnance)) { pl.sk = 'atk'; return false; }
     pl.state = 'transit';
@@ -240,7 +275,14 @@ window.WW = window.WW || {};
     } else {
       const sl = bomberSlot(i), alt = pl.pt.alt || (pl.kind === 'dive' ? 54 : 30);
       if (pl.kind === 'dive') keep(pl, w, sl[0] * lk, sl[1] * lk, alt + sl[2], dt);
-      else keep(pl, w, (sl[0] - (6 + Math.min(2, Math.ceil(nb / 3) - 1) * 8) * PKV) * lk, (sl[1] - 6 * PKV) * lk, alt + sl[2], dt);   // under the dive bombers
+      else {
+        // Descend together near the reported position. Stay with the guide
+        // until a fresh sighting. Level bombers keep their cruise height.
+        const low = w.go && !pl.level && w.dT < TIGHT_D;
+        const y = low ? Math.max(6, 8 + sl[2]) : alt + sl[2];
+        const trail = (6 + Math.min(2, Math.ceil(nb / 3) - 1) * 8) * PKV;
+        keep(pl, w, (sl[0] - trail) * lk, (sl[1] - 6 * PKV) * lk, y, dt);
+      }
     }
     return true;
   }
@@ -254,5 +296,5 @@ window.WW = window.WW || {};
   function reset() { waves = []; ST.forms = []; }
   WW.on('roundStart', reset);
   WW.on('setupStart', reset);
-  Object.assign(S, { newWave, forming, escort, formation, reset, TOP, stats: ST, _waves: () => waves });   // dive / torp: air_attack.js
+  Object.assign(S, { newWave, forming, committed, escort, formation, reset, TOP, stats: ST, _waves: () => waves });   // dive / torp: air_attack.js
 })();

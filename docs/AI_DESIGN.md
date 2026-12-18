@@ -36,7 +36,9 @@ Goal (user): World-of-Warships feel. Each type plays its role and avoids fights 
 
 **Morale / withdrawal.** HP < ~30–35%, or flooding, or alone and outgunned → withdraw toward own carrier, own fleet or land cover. A DD lays smoke if available. A withdrawing ship still shoots back but doesn't chase.
 
-**Breaking off and retiring (implemented).** A side whose last battleship, cruiser or destroyer in fighting shape (hp ≥ 35%) is gone is *broken*: its commander goes to `withdraw`, its cripples head home, and its carrier runs for its own edge. A side that still has a fit carrier with a real strike group and the light to fly is not broken by the gun-ship rules (fleet_resolve.js, Oct 2026: Spruance stayed in the fight on 4-5 June with a thin screen); by night it can be. Once it has stayed broken for 30 s and every ship it has left (subs aside) is either back in its home waters or out of the enemy's sight for 45 s, the round ends: "<winner> victory / <loser> fleet retires" (`victory` event with `reason: 'retire'`). That gives a decision without hunting a lone carrier for minutes. The stronger side presses late with its gun ships, but not into the enemy carrier's lair or the enemy's home waters. Round ends: kill (annihilation), retire, stall (only subs left), time (tonnage at the cap).
+**Breaking off and retiring.** Surface losses can break a fleet. A carrier with enough planes to keep attacking can keep it in the fight during flying hours. The commander counts bombers in the hangar, rearming and committed to a strike. Returning planes, scouts and planes waiting to land still belong to the group but cannot sustain a battle by themselves.
+
+Once a fleet breaks, it heads home. The round can end when it gets clear and the pursuit has stopped closing. A commander loses the pursuit order when the last usable report of the opposing fleet expires. Surface patrols then resume searching.
 
 **Commander (js/fleet_cmd.js)**, per side, every ~2 s:
 - Posture from known strength ratio × time: search → approach → engage → (withdraw | press). Late round, the stronger side presses for a decision with gun ships. The carrier never presses.
@@ -46,10 +48,21 @@ Goal (user): World-of-Warships feel. Each type plays its role and avoids fights 
 ## 1. Per type
 
 ### Carrier
-- Targets: none with guns except self-defence (its small guns shoot what's close). The real weapon is the air group.
-- Engagement: stand-off. Stays behind its screen, upwind for flight ops, far from detected gun ships (keeps danger ~0). Withdraws on any detected surface threat inside ~1.5× the enemy's best gun range. Never charges, even late round.
-- Allies: it's the centre of the formation. Escorts hold stations around it. When alone, it runs toward the nearest friendly group.
-- Air: keeps a standing CAP (2–4 fighters, rotated on fuel). Launches strikes only on detected targets, picking by value, detection freshness, distance, and the AA around the target. Holds strikes back when its own position is under air attack (fighters first). Recovers planes when they return.
+- A carrier group starts with a shared operating area. Carriers steam into the wind for deck work and return to their assigned stations. Nearby threats take priority over station keeping.
+- The commander gives each working carrier a guard before covering damaged carriers that are heading home. Extra ships cover the formation or join the surface force. A guard stays with its carrier during a long search. At night, extra escorts rejoin the surface force once the last raid clears.
+- In flying weather each side waits for its own first strike before advancing the battle line. Scouting flights and shore-based attacks leave that decision to the carriers. The wait has a time limit so an unsuccessful search still leads to action.
+- After a long loss of contact, one scout checks distant sectors while others fill nearby gaps. A search flight can turn back over open water where the edge of the chart would cut its sweep short.
+- Nearby decks share fighter patrols. Only armed raids call up extra fighters. Each carrier can pause its launches independently.
+- The commander first protects a threatened carrier, then prefers a recent report of a working enemy deck. Comparable targets split the available strikes. When the scouts find only one good target, multiple carriers can concentrate on it.
+- A lone destroyer sighting normally draws one small flight. Other carriers keep their planes available while that flight is still out. A ship closing on a carrier can draw a larger response.
+- A destroyer screen left without air cover in daylight can turn for home once its last counterstrike finishes. The commander needs evidence of enemy air power. A nearby friendly airfield can keep the screen in the fight.
+- At night, a fleet with only carrier guards and no action under way can disengage. A pre-dawn round waits for daylight.
+
+### Flight deck
+- Aircraft assemble from the first takeoff. A joint flight waits briefly for a second carrier. When the deck switches to landings, a formed group with at least 80% of its remaining bombers airborne can leave two or more delayed bombers for a follow-up flight.
+- The next group must leave deck time for aircraft already committed, including those still pulling out of a pass. Returning fighters that rejoin the patrol count before the carrier asks for replacements.
+- Carriers count each other's pending bomber alerts when responding to a nearby threat. If the report is more than eight seconds old, outside the carrier's alert radius or the target is gone, the deck cancels outstanding alert orders and returns waiting planes to the hangar. A plane already on the elevator continues its sortie.
+- The landing pattern uses paired circuits on both sides of the wake. The deck calls individual aircraft in as the approach clears. A missed approach goes around. An aircraft diverting to another deck keeps its arrival time.
 
 ### Battleship
 - Targets: enemy battleships and cruisers first, the carrier if reachable, destroyers only when close or nothing else is available. Never wastes main guns on PT boats (secondaries handle them). Submarines are ignored.
@@ -89,12 +102,15 @@ Goal (user): World-of-Warships feel. Each type plays its role and avoids fights 
 ### Fighters
 - Home carrier first. CAP orbits over own carrier and engages bombers before fighters: torpedo bombers on a run > dive bombers in the wheel > others > fighters. It only chases out to a leash radius, then returns.
 - Escort: close cover stays with the bombers; top cover engages enemy fighters attacking the strike. Breaks off to save a bomber under attack.
-- Recall: if own carrier is under air attack and fuel allows, escorts and fighters return to defend.
+- Fighters still forming nearby can return to defend their carrier. A strike that has departed keeps its escorts.
 - Gun fights and dogfight manoeuvres stay as they are (air_dogfight.js is good).
 
 ### Dive and torpedo bombers
-- Strike target: the commander's choice, using intel (detected or last-known). Retargets to a better or crippled target in the same area if the original is gone or hidden. Avoids flying through heavy AA umbrellas en route (route around the detected AA field).
-- Damaged or attacked by fighters with no escort: jettison and RTB. Torpedo bombers keep the anvil; dive bombers keep the wheel.
+- Aircraft fly to the reported position, allowing for the ship's last reported course and speed. The wave leader can divert to a fresh contact within reach. If the group finds nothing after a short search, it turns home.
+- A strike already under way can continue after its carrier sinks. Returning aircraft look for a friendly deck or airfield and can ditch near friendly ships.
+- Damaged aircraft can jettison and return. Dive bombers peel off in staggered groups.
+- A torpedo pilot who spots a ship late can still fly straight in if already low, aligned and able to settle before the pass ends. A pilot who misses the release window climbs away with the torpedo for another attempt.
+- Most torpedo pilots hold low and level for 0.65 simulation seconds before releasing. Under heavy pressure a pilot can drop early while still leveling off, with a wider aiming error. Following a panicked leader does not by itself make a wingman panic. A stricken USN pilot can still make a last-chance drop. In each case the payload separates from the plane and falls into the water.
 - The air staff (air_staff.js, Oct 2026): strikes fly a plotted route to an initial point on the side of the target away from the known AA (out of a low sun, through cloud), round the enemy island base and remembered CAP; the escort follows the expected CAP, the CAP and a commitment ceiling keep a carrier from emptying itself, a costly strike shrinks the next, a mauled air group goes defensive, and a strike caught by overwhelming fighters with a thin escort breaks off (IJN presses longer). See ARCHITECTURE.md "The air staff".
 
 ### Scout floatplanes

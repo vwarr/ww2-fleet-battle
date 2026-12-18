@@ -77,7 +77,7 @@ window.WW = window.WW || {};
   const NO_BOMB = { pt: 1 };
   const bombsFor = u => !!u && !NO_BOMB[u.type];   // may a bomber attack ship u (as seen)
   function pickTarget(from, opts) {
-    if (!WW.intel) return WW.shipAI && WW.shipAI.pickStrikeTarget ? WW.shipAI.pickStrikeTarget(from) : null;
+    if (!WW.intel) return null;
     const nation = from.nation, now = WW.time.now, near = opts && opts.near, gun = from.kind === 'fighter';
     // a deck load passes over the screen only while the big ship the commander believes afloat is known within its reach
     // (any contact, not only one in sight): one out of reach leaves the screen and the cruisers in reach as the secondary
@@ -120,9 +120,29 @@ window.WW = window.WW || {};
   }
 
   // ---------- air boss ----------
-  function capWanted(cv) { // ai_carrier.js capWanted when present (standing element, 4 under a raid)
-    if (WW.shipAI && WW.shipAI.capWanted) return +WW.shipAI.capWanted(cv) || 0;
-    return picture(cv).near ? 4 : cv.nation === 'IJN' ? 3 : 2;
+  function cvKnown(nation, age = 90) {
+    return WW.intel.enemyShips(nation, { fresh: age }).some(c =>
+      c.unit.alive && !c.unit.sinking && !c.unit.isBase && WW.intel.typeOf(c) === 'carrier');
+  }
+  // Nearby decks share the response to a raid. Count their standing patrols
+  // before calling up extra elements, keeping some fighters for the strike.
+  const CAP_DUSK = 120, CAP_DARK = 45, SUPPORT_R = 240;
+  function capWanted(cv) {
+    const elem = cv.nation === 'IJN' ? 3 : 2, fighters = cv.wingF || cv.hangar?.fighter || 0;
+    const base = elem * Math.max(1, Math.round(fighters / 9));
+    const raid = picture(cv).armed;
+    const nearby = cv.isBase ? [] : WW.fleetCmd.side(cv.nation).groups.carrier.active;
+    let decks = 1;
+    for (const q of nearby) if (q !== cv && q.alive && !q.deckOut &&
+        WW.dist2(q.x, q.z, cv.x, cv.z) < SUPPORT_R * SUPPORT_R) decks++;
+    if (raid) {
+      const need = elem * Math.ceil(raid / (elem * decks));
+      return fighters < 14 ? 4 : WW.clamp(need, base + elem, base * 3);
+    }
+    const light = WW.dayNight.lightLeft();
+    if (light < CAP_DARK) return 0;
+    if (light < CAP_DUSK || (!cv.isBase && WW.staff.airSpent(cv.nation))) return elem;
+    return decks === 1 && fighters >= 14 && cvKnown(cv.nation) ? base + elem : base;
   }
   function capState(cv) {
     let on = 0, low = 0, coming = 0;
@@ -290,5 +310,5 @@ window.WW = window.WW || {};
 
   function reset() { for (const k in ST) ST[k] = 0; }
   WW.on('roundStart', reset);
-  WW.airOps = { CAP_R, LEASH, LEASH2, RAID_R, RELIEF, stats: ST, fighter, bomber, pickTarget, bombsFor, capWanted, capState, picture, underAttack, armed }; // + plan, reserve, pursuit, beaten (air_boss.js)
+  WW.airOps = { CAP_R, LEASH, LEASH2, RAID_R, RELIEF, stats: ST, fighter, bomber, pickTarget, bombsFor, cvKnown, capWanted, capState, picture, underAttack, armed }; // + plan, reserve, pursuit, beaten (air_boss.js)
 })();

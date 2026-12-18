@@ -13,7 +13,7 @@
 // good (PERM_P per hit past the second / damageControl). The repair clock runs at half speed while 3 or more fires burn.
 // While out (cv.deckOut = { until, perm, hits, t0 }): no launches (air_boss.js, ai_carrier.js), no recoveries
 // (air_deck.js holds the deck; air_recovery.js waves off a plane in the groove). Planes coming home hold in the
-// stack when they have the fuel to wait (HOLD_S when another deck is open); otherwise they divert to another deck of
+// stack when they have the fuel to wait and the repairs will finish before an alternate can take them. Otherwise they divert to another deck of
 // the side or ditch by a friendly ship (air_flight.js orphan / ditchBy). Events: 'deckOut' { ship, until, perm,
 // hits, x, z }, 'deckBack' { ship, out }. Also the hangar load (hangarLoad): bombers being armed and fuelled below
 // for a strike about to go (Akagi at Midway: the strike re-arming in the hangar when Best's bomb hit).
@@ -32,8 +32,7 @@ window.WW = window.WW || {};
 (function () {
   'use strict';
   var OUT_P0 = 0.4, OUT_P1 = 0.25, OUT_MAX = 0.95, OUT_T = [60, 100], OUT_ADD = 0.5, PERM_P = 0.25;
-  var HOLD_S = 45, HOLD_FUEL = 25, HOME_R = 150;   // a plane home (HOME_R) holds with HOLD_FUEL s of fuel to spare for a
-  // deck back within HOLD_S s (longer when no other deck of the side is open); else it diverts or ditches
+  var HOLD_S = 45, HOLD_FUEL = 25, HOME_R = 150;   // keep the plane home for short repairs if it has the fuel to wait
   var BOOM_PERM = 6, BOOM_T = 2;       // a deck-load explosion: this big a load wrecks the deck for the round, a smaller one BOOM_T x as long
   var SEE_R = (WW.intel && WW.intel.R.AIR) || 100, KNOW_T = (WW.intel && WW.intel.T.SHIP_TTL) || 180;
   var stats = null, tick = 0, seen = {};   // seen[nation]: Map(enemy carrier -> when its planes last saw her deck wrecked)
@@ -101,12 +100,6 @@ window.WW = window.WW || {};
     if (cv.ai && cv.ai.queue) cv.ai.queue.length = 0;
   }
 
-  // another open deck of the side
-  function otherDeck(p) {
-    var ships = WW.world.ships;
-    for (var i = 0; i < ships.length; i++) { var s = ships[i]; if (s !== p.carrier && s.alive && !s.sinking && !s.isBase && s.type === 'carrier' && s.hangar && s.nation === p.nation && !s.deckOut) return true; }
-    return false;
-  }
   // an enemy plane within SEE_R sees her deck still wrecked (scouts, searchers, strikes, fighters alike)
   function sight(s) {
     var P = WW.world.planes, n = WW.enemyOf(s.nation);
@@ -135,7 +128,17 @@ window.WW = window.WW || {};
       // decided on arrival: in the stack, or on the way home within HOME_R (out for good: anywhere on the way home)
       if (!home || (p.state === 'landing' ? p.deckPh === 'final' || p.deckPh === 'trap' : !perm && WW.dist2(p.x, p.z, c.x, c.z) >= HOME_R * HOME_R)) continue;
       var left = c.deckOut.perm ? Infinity : c.deckOut.until - now;
-      if (p.fuel > left + HOLD_FUEL && (left < HOLD_S || !otherDeck(p))) { if (!p._deckHeld) { p._deckHeld = true; stats.held++; } continue; }
+      if (p.fuel > left + HOLD_FUEL) {
+        // A long queue at the open deck may take longer than the repairs.
+        var alt = left >= HOLD_S && WW.airDeck.earlierDeck(p, left);
+        if (!alt) {
+          if (!p._deckHeld) { p._deckHeld = true; stats.held++; }
+          continue;
+        }
+        p._deckOutDiv = true;
+        F.divertTo(p, alt); stats.diverted++;
+        continue;
+      }
       p._deckOutDiv = true;
       var was = p.carrier;
       F.orphan(p); p.mTrack = undefined;

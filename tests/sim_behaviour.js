@@ -388,7 +388,10 @@ function install(P) {
       if (B.sees && R.firstSight === null) for (const o of enemies(s)) { try { if (B.sees(s.nation, o)) { R.firstSight = t; break; } } catch (e) { /* */ } }
     }
     for (const s of L) {
-      const en = enemies(s), sp = s.speed / (s.stats.speed * (s.speedK || 1)); // share of what it can make now (damage slows ships)
+      // Match Ship.move's speed ceiling. In rough water even an undamaged
+      // boat at full throttle can be below 80% of its calm-water speed.
+      const sea = WW.weather ? WW.weather.seaSpeedK(s) : 1;
+      const en = enemies(s), sp = s.speed / (s.stats.speed * (s.speedK || 1) * sea);
       // ---- carriers ----
       // a crippled carrier (hp < CRIP, or making <= CRIP_V u/s) once its side has broken is the cripple left behind and
       // run down (Hornet at Santa Cruz, Hiryu): out of the carrier checks, like the samples while the side is broken;

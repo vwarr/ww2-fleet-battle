@@ -82,7 +82,7 @@ window.WW = window.WW || {};
   }
   // A stricken USN bomber on (or close to) its attack: the bomb or torpedo goes now, wide. Sim: one stable point (the
   // shoot-down); the torpedo's line draws WW.rand as air_attack.js torp does. Returns true if it released.
-  var STR_R = 70, STR_A = 0.6, TORP_Y = 8, TORP_RANGE = 140;
+  var STR_R = 70, STR_A = 0.6, TORP_Y = 8;
   function stricken(p) {
     if (p.nation !== 'USN' || !p.ordnance || p.level || (p.kind !== 'dive' && p.kind !== 'torpedo')) return false;
     var t = p.diveTgt || p.target;
@@ -96,9 +96,11 @@ window.WW = window.WW || {};
       p.aimE = null;                                                        // no settled aim: the error is rolled now, at its widest
       w = WW.combat.dropBomb(p, t); p.dropV = null;
     } else {
+      // The pilot's last chance is intentionally earlier than a normal pass.
+      // Share the falling model, but don't make a stricken pilot wait for the cue.
       if (!(ahead && p.y < TORP_Y && (p.phase === 'run' ? dh < (p.dropR || 100) + 40 : p.state === 'attack' && dh < STR_R + 40))) return false;
       var hz = WW.intercept && WW.intercept.harried ? WW.intercept.harried(p) : 1, k = WW.intercept ? WW.intercept.HARRY.torp : 0.16;
-      w = WW.combat.fireTorpedo(p, p.x + c, p.z + s, p.heading + (WW.rand() + WW.rand() - 1) * 1.7 * k * Math.max(hz, 0.6), p.nation, TORP_RANGE);
+      w = WW.strike.releaseTorpedo(p, p.heading + (WW.rand() + WW.rand() - 1) * 1.7 * k * Math.max(hz, 0.6));
     }
     if (!w) return false;
     w.stricken = true; p.dropped(); count.stricken++;

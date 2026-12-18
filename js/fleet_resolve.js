@@ -6,8 +6,8 @@
 //    Hornet in the fight with Yorktown lost and a thin screen; Fletcher left Coral Sea only with Lexington sunk and
 //    Yorktown's air group worn down; Nagumo and Yamamoto retired once all four carriers were burning. So: while the
 //    side has a carrier afloat, fit (hp >= CRIP), her deck not out for good (ship_deck.js wrecked; a deck out for a
-//    while is patched and still counts) and STRIKE_K of the strike planes (dive + torpedo: hangar, re-arming, in the
-//    air) the side started with, at least STRIKE_MIN of them, and the light to fly by now or within FLY_AHEAD s, the
+//    while is patched and still counts) and STRIKE_K of its original strike planes available or on a strike,
+//    at least STRIKE_MIN of them, and the light to fly by now or within 60 s, the
 //    gun-ship break rules do not fire and the strength picture only opens the range (no break after WD_BREAK).
 //    STRIKE_K per navy: the USN of 1942 husbanded its few carriers (Nimitz's "calculated risk"), the IJN pressed on
 //    with what it had (Yamaguchi's Hiryu struck twice alone). By night the carriers cannot strike: a carrier force
@@ -24,34 +24,20 @@
 window.WW = window.WW || {};
 (function () {
   'use strict';
-  var STRIKE_K = { USN: 0.4, IJN: 0.3 }, STRIKE_KD = 0.35, STRIKE_MIN = 12, FLY_AHEAD = 60;
+  var STRIKE_K = { USN: 0.4, IJN: 0.3 }, STRIKE_KD = 0.35, STRIKE_MIN = 12;
   var CONFIRM = 6, RESUME = 1.2;
   var TUNE = { hold: 1 };   // 0: off (A/B)
-  var crip = function () { return WW.fleetGroups ? WW.fleetGroups.CRIP : 0.35; };
-  var wrecked = function (s) { return !!(WW.shipDeck && WW.shipDeck.wrecked(s)); };
-  function light() {   // flying now, or within FLY_AHEAD s (fleet_cmd.js airWar's dawn look-ahead)
-    var D = WW.dayNight;
-    return !D || D.canFly() || D.level(D.roundT() + FLY_AHEAD) >= D.FLY_MIN;
-  }
-  // the strike planes of nation n's carriers that can still fly a strike (fit, deck not wrecked)
-  function strikeN(n, fitOnly) {
-    var S = WW.world.ships, k = 0, F = WW.fleetCmd;
-    for (var i = 0; i < S.length; i++) {
-      var q = S[i]; if (!q.alive || q.sinking || q.isBase || q.nation !== n || q.type !== 'carrier') continue;
-      if (fitOnly && (q.hp < crip() * q.maxHp || wrecked(q))) continue;
-      k += F.airGroup(q);
-    }
-    return k;
-  }
-  // does side B still have the striking power to stay in the fight? (its own true state)
+  // For the decision to fight on, count the next load and committed bombers.
+  // A landing queue can tie up most of a wing for several minutes.
   function striking(B) {
-    if (B.strike0 === undefined) B.strike0 = strikeN(B.nation, false);   // the first tick: the air groups it brought
-    if (!TUNE.hold || !B.strike0 || !light()) return false;
-    var k = STRIKE_K[B.nation] !== undefined ? STRIKE_K[B.nation] : STRIKE_KD;
-    return strikeN(B.nation, true) >= Math.max(STRIKE_MIN, k * B.strike0);
+    const { active, decks } = B.groups.carrier;
+    if (B.strike0 === undefined) B.strike0 = decks.reduce((sum, q) => sum + WW.fleetCmd.airGroup(q), 0);
+    if (!TUNE.hold || !B.strike0 || !B.canFlySoon) return false;
+    const ready = active.reduce((sum, q) => sum + Math.min(WW.fleetCmd.airGroup(q, true), WW.staff.wingLimit(q)), 0);
+    return ready >= Math.max(STRIKE_MIN, (STRIKE_K[B.nation] ?? STRIKE_KD) * B.strike0);
   }
   // the enemy as side B knows it: airUp = a known enemy carrier, fit as last seen, not seen wrecked or proven bare
-  function foeStriking(airUp) { return !!(TUNE.hold && airUp && light()); }
+  function foeStriking(B, airUp) { return !!(TUNE.hold && airUp && B.canFlySoon); }
   // The strength-picture withdraw with hysteresis. low: the ratio is under the doctrine's withdrawRatio (and the
   // other conditions of fleet_cmd.js hold). Returns true while the side should take / keep posture 'withdraw'.
   function ratioWithdraw(B, low, now) {

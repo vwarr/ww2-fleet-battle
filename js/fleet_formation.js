@@ -1,10 +1,10 @@
 // fleet_formation.js - WW.formation: the formation doctrine the commander's stations use (fleet_groups.js) and the
 // station keeping of the ships (ai_surface.js followStation, ai_carrier.js). Pure sim, no randomness.
-//  - AA ring (doctrine.ringR > 0, USN): each carrier's escorts hold a tight circle ringR out (25-45), the first
+//  - AA ring (doctrine.ringR > 0, USN): each carrier's escorts hold a tight circle ringR out, the first
 //    slot on the threat axis (the bearing of the enemy's centre, else the axis of advance), the others spread to
 //    either side of it. The station is live: it moves with the carrier, so when the carrier turns into the wind
 //    its escorts match its course and speed and the whole group turns together. ships.js lets a ring escort inside
-//    the carrier's personal space (ship.ringCv). doctrine.ringR = 0 (IJN): the old loose ring (~80, along the axis).
+//    the carrier's personal space (ship.ringCv). doctrine.ringR = 0 (IJN): a wider ring on the same bearing.
 //  - Escorts per carrier: a battleship when the side has two or more and doctrine.ringBB, the cruiser when the side
 //    has two or more, then up to doctrine.ringDD destroyers (always one DD; the rest go to the screen / flotilla).
 //  - Vanguard (doctrine.vanguard, IJN): in search, approach and engage the carriers hang back vanguard x the map width
@@ -28,43 +28,50 @@ window.WW = window.WW || {};
   function ringCounts(B, ncv, nbb, nca, ndd) {
     var d = B.doctrine;
     if (!ncv) return { bb: 0, ca: 0, dd: 0 };
-    var bb = d.ringBB && nbb >= 2 ? 1 : 0;
-    var ca = nca >= 2 ? Math.min(ncv, nca - 1) : 0;
-    var dd = Math.min(ndd, Math.max(1, Math.min(Math.round(d.ringDD || 1) * ncv, ndd - 2)));
-    // every carrier gets at least one escort while the side has one to give: destroyers first, then a cruiser, then
-    // a battleship off the line (a carrier steaming alone under air attack was nobody's doctrine)
+    // At night release the extra escorts to the surface force once the last
+    // raid clears. Retain a guard per deck, using the lightest ships first.
+    let bb = 0, ca = 0, dd = 0;
+    if (B.airRaid || B.canFlySoon) {
+      bb = d.ringBB && nbb >= 2 ? 1 : 0;
+      ca = Math.max(0, Math.min(ncv, nca - 1));
+      dd = Math.min(ndd, Math.max(1, Math.min(Math.round(d.ringDD || 1) * ncv, ndd - 2)));
+    }
     if (bb + ca + dd < ncv) dd = Math.min(ndd, ncv - bb - ca);
     if (bb + ca + dd < ncv) ca = Math.min(nca, ncv - bb - dd);
-    if (bb + ca + dd < ncv && !bb) bb = Math.min(nbb, ncv - ca - dd);
+    if (bb + ca + dd < ncv) bb = Math.min(nbb, ncv - ca - dd);
     return { bb: bb, ca: ca, dd: dd };
   }
-  // after assign(): spread the escorts over the carriers (round robin, big ships first) and tag ship.ringCv.
-  // Guards (o.guard): the first GUARD_N escorts of each carrier (one while it has fewer than three) hold its ring in
-  // every posture and leave it for no target, sortie or sub hunt beyond GUARD_R of the carrier (ai_surface.js
-  // ringHold): a carrier always keeps its close AA escort while it has one (Hornet, Yorktown, the Kido Butai).
-  var GUARD_N = 2, GUARD_R = 120;
-  function tagRing(B, cvs) {
-    var per = {}, tot = {}, k = 0, list = [];
-    B.orders.forEach(function (o) { o.ship.ringCv = null; o.guard = false; });
-    if (!cvs.length) return;
-    B.groups.carrier.members.forEach(function (s) {
-      if (s.type === 'carrier') return;
-      var o = B.orders.get(s.id); if (!o) return;
-      var cv = cvs[k++ % cvs.length], n = per[cv.id] = (per[cv.id] || 0) + 1;
-      o.ringCv = cv; o.ringSlot = n - 1;
-      if (B.doctrine.ringR > 0 && o.role === 'escort') s.ringCv = cv;
-      if (o.role === 'escort') { tot[cv.id] = (tot[cv.id] || 0) + 1; list.push(o); }
-    });
-    // A carrier task force on its own (no battle line, screen or flotilla) has no guards: its escorts are its only
-    // surface force and go out to meet the enemy (fleet_groups.js sortie; held back, carrier rounds ran to time)
-    // Nor once the enemy has no flight deck left (its carriers sunk or gone, its island base knocked out):
-    // with no air attack to come, the screen joins the surface fight (it held back the late action otherwise).
-    var G = B.groups, surf = G.main.members.length + G.screen.members.length + G.flotilla.members.length, g = {};
-    // (the admirals assume the enemy's decks until they are seen to go: a carrier sunk is known to both sides)
-    var air = false, S = WW.world.ships, eb = WW.islandBase && WW.islandBase.base;
-    for (var i = 0; i < S.length && !air; i++) { var u = S[i]; if (u.nation !== B.nation && u.type === 'carrier' && u.alive && !u.sinking && !u.escaped) air = true; }
-    if (eb && eb.nation && eb.nation !== B.nation && !eb.neutralized) air = true;
-    list.forEach(function (o) { var id = o.ringCv.id, n = g[id] = (g[id] || 0) + 1; o.guard = surf > 0 && air && n <= (tot[id] >= 3 ? GUARD_N : 1); });
+  // Give each working deck a guard before assigning a ship to a retiring deck.
+  // Keep existing pairs when possible, then use the nearest spare. Rebuilding by
+  // list position made every other escort change carriers after a single loss.
+  const GUARD_R = 120;
+  function tagRing(B) {
+    const { active, decks } = B.groups.carrier;
+    const spare = [];
+    for (const o of B.orders.values()) {
+      o.ship.ringCv = null;
+      o.guard = false;
+      if (o.role === 'escort') spare.push(o);
+      else o.ringCv = null;
+    }
+    function assign(cv, guard) {
+      if (!spare.length) return;
+      let best = 0, score = Infinity;
+      for (let i = 0; i < spare.length; i++) {
+        const o = spare[i], q = o.ship;
+        const distance = WW.dist(q.x, q.z, cv.x, cv.z);
+        const cost = distance - (o.ringCv === cv ? GUARD_R : 0);
+        if (cost < score) { best = i; score = cost; }
+      }
+      const o = spare.splice(best, 1)[0];
+      if (o.ringCv !== cv) o.onSta = false;
+      o.ringCv = cv;
+      o.guard = guard;
+      if (B.doctrine.ringR > 0) o.ship.ringCv = cv;
+    }
+    for (const cv of decks) assign(cv, true);
+    const extra = active.length ? active : decks;
+    for (let i = 0; extra.length && spare.length; i++) assign(extra[i % extra.length], false);
   }
   // The station of ring escort o: live point { x, z } (null when it has no carrier)
   function ringPoint(o, out) {
@@ -95,7 +102,7 @@ window.WW = window.WW || {};
     else if (a && a.raid && now - a.t < RAID_HOLD) h = a.h;
     else { // no raid on the plot: the bearing of the nearest known enemy flight deck (carrier or air base), where raids come from
       var ec = B.enemyCentre, cs = WW.intel ? WW.intel.enemyShips(B.nation) : [], bd = 1e18, bc = null;
-      for (var k = 0; k < cs.length; k++) { var w = cs[k].unit; if (!w || !w.alive || !(w.type === 'carrier' || w.isBase)) continue; var d2 = WW.dist2(cv.x, cv.z, cs[k].x, cs[k].z); if (d2 < bd) { bd = d2; bc = cs[k]; } }
+      for (var k = 0; k < cs.length; k++) { var w = cs[k].unit; if (!w || !w.alive || !(WW.intel.typeOf(cs[k]) === 'carrier' || w.isBase)) continue; var d2 = WW.dist2(cv.x, cv.z, cs[k].x, cs[k].z); if (d2 < bd) { bd = d2; bc = cs[k]; } }
       h = bc ? Math.atan2(bc.z - cv.z, bc.x - cv.x) : ec ? Math.atan2(ec.z - cv.z, ec.x - cv.x) : B.axis.h;
     }
     if (!a) a = A[cv.id] = { h: h, t: now, raid: false };
@@ -103,7 +110,7 @@ window.WW = window.WW || {};
     if (Math.abs(WW.angleDiff(a.h, h)) > RAID_HYST) a.h = h;
     return a.h;
   }
-  // stations(): the escorts' ring stations. Old loose ring (ringR 0) along the axis; tight AA ring on the threat axis.
+  // stations(): place both loose and tight escort rings on the threat axis.
   // Which escort takes which ring slot: the slots in use (the first k of the table) and the escorts, both in bearing
   // order round the carrier, matched by the cyclic shift that moves the screen least. When the threat axis swings, the
   // ring turns the short way and the escort already nearest the threat bearing takes it (no ship crosses the ring).
@@ -122,29 +129,28 @@ window.WW = window.WW || {};
     for (j = 0; j < cur.length; j++) cur[j].q.ringPos = j < sl.length ? sl[(j + best) % sl.length] : j;
   }
   var LOOSE_A = LOOSE.map(function (r) { return Math.atan2(r[1], r[0]); });
-  function ringStations(B, set, at) {
-    var d = B.doctrine, per = new Map();
-    B.groups.carrier.members.forEach(function (q) {
-      var o = q.type !== 'carrier' && B.orders.get(q.id), cv = o && o.ringCv && o.ringCv.alive ? o.ringCv : null;
-      if (cv) { if (!per.has(cv)) per.set(cv, []); per.get(cv).push(q); }
-    });
-    per.forEach(function (list, cv) { slotMap(cv, list, threatAxis(B, cv), d.ringR > 0 ? RING_A : LOOSE_A); });
-    B.groups.carrier.members.forEach(function (q) {
-      if (q.type === 'carrier') return;
-      var o = B.orders.get(q.id); if (!o) return;
-      var cv = o.ringCv && o.ringCv.alive ? o.ringCv : null, g = cv || q;
-      o.looseR = 0;
-      if (!cv) { var r0 = LOOSE[(o.ringSlot || 0) % 5]; o.ringR = 0; set(q, at(g.x, g.z, r0[0], r0[1])); return; }
-      var th = threatAxis(B, cv);
-      if (!(d.ringR > 0)) { // the loose ring (IJN): its offsets turned onto the threat axis, live on the carrier
-        var r = LOOSE[(q.ringPos !== undefined ? q.ringPos : o.ringSlot || 0) % 5], rk = WW.admirals ? WW.admirals.ringK(cv) : 1; // rk: the admiral's flagship (admirals.js) keeps its escorts closer
-        o.ringR = 0; o.ringA = th + Math.atan2(r[1], r[0]); o.looseR = Math.hypot(r[0], r[1]) * rk;
-        var lp = ringPoint(o); set(q, { x: WW.clamp(lp.x, 30, WW.cfg.MAP_W - 30), z: WW.clamp(lp.z, 30, WW.cfg.MAP_H - 30) }); return;
+  function ringStations(B, set) {
+    const tight = B.doctrine.ringR > 0, angles = tight ? RING_A : LOOSE_A;
+    const per = new Map();
+    for (const q of B.groups.carrier.members) {
+      const o = B.orders.get(q.id), cv = o.ringCv;
+      if (!cv || !cv.alive) continue;
+      if (!per.has(cv)) per.set(cv, []);
+      per.get(cv).push(q);
+    }
+    for (const [cv, list] of per) {
+      const th = threatAxis(B, cv);
+      slotMap(cv, list, th, angles);
+      const scale = WW.admirals ? WW.admirals.ringK(cv) : 1;
+      for (const q of list) {
+        const o = B.orders.get(q.id), slot = q.ringPos % angles.length;
+        o.ringA = th + angles[slot];
+        o.ringR = tight ? Math.max(B.doctrine.ringR, (q.stats.length + cv.stats.length) * 0.6 + 6) : 0;
+        o.looseR = tight ? 0 : Math.hypot(...LOOSE[slot]) * scale;
+        const p = ringPoint(o);
+        set(q, { x: WW.clamp(p.x, 30, WW.cfg.MAP_W - 30), z: WW.clamp(p.z, 30, WW.cfg.MAP_H - 30) });
       }
-      o.ringA = th + RING_A[(q.ringPos !== undefined ? q.ringPos : o.ringSlot || 0) % RING_A.length];
-      o.ringR = Math.max(d.ringR, (q.stats.length + cv.stats.length) * 0.6 + 6);
-      var p = ringPoint(o); set(q, { x: WW.clamp(p.x, 30, WW.cfg.MAP_W - 30), z: WW.clamp(p.z, 30, WW.cfg.MAP_H - 30) });
-    });
+    }
   }
   // How far behind the main body the carriers hold (the vanguard runs ahead of them) while searching / approaching.
   function vanguardBack(B, back) {

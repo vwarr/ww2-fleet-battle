@@ -23,6 +23,7 @@ window.WW = window.WW || {};
   const ST = { opp: 0, oppHome: 0, bingo: 0, diverts: 0, ditchBy: 0, fuelDitch: 0, dmgDitch: 0, noDeck: 0, escorts: 0, fullSpeed: 0, short: 0 };
   const cruise = p => p.pt.cruise || p.pt.speed * 0.8;
   const reserve = p => (p.pt.range / p.pt.speed) * 6 * RES_K;   // the full load as aircraft.js fills it, x RES_K
+  const inReach = (p, d) => d / cruise(p) * CRUISE_BURN < Math.max(p.fuel, 0) + reserve(p);
 
   // Bingo (aircraft.js transit / attack): turn for home when the fuel left only just covers the way home at cruise
   // (the cruise burn, CRUISE_BURN per s)
@@ -83,10 +84,14 @@ window.WW = window.WW || {};
   function orphan(p) {
     if (p.ditchTo) return true;
     if (p.state === 'takeoff' || p.state === 'rollout' || p.deckPh === 'final' || p.deckPh === 'trap' || p.carrier.isBase) return false;
+    // Losing the home deck doesn't turn a departed strike around mid-flight.
+    // Normal fuel and recall checks still apply. Divert on the way back.
+    if (p.wave && p.wave.go && !p.wave.done && !p.recall && (p.state === 'transit' || p.state === 'attack') &&
+        p.target && p.target.alive && (p.ordnance || p.phase || (p.kind === 'fighter' &&
+          p.wave.members.some(q => q.alive && q.ordnance && q.state !== 'return')))) return true;
     const best = nearestDeck(p), bd = best ? WW.dist(p.x, p.z, best.x, best.z) : 1e9;
-    const reach = d => d / cruise(p) * CRUISE_BURN < Math.max(p.fuel, 0) + reserve(p);
     let fld = null;
-    for (const f of fields) { const r = f(p); if (r && reach(r.d) && (!fld || r.d < fld.d)) fld = r; }
+    for (const f of fields) { const r = f(p); if (r && inReach(p, r.d) && (!fld || r.d < fld.d)) fld = r; }
     if (fld && (!best || fld.d < bd * FIELD_K)) {   // a friendly field takes it (its accept() hands it over)
       fld.accept(p);
       if (WW.emit) WW.emit('airOrder', { carrier: p.carrier, order: 'divert', plane: p, squadron: p.squadron || null });
@@ -100,9 +105,12 @@ window.WW = window.WW || {};
   function nearestDeck(p) {
     let best = null, bd = 1e9;
     for (const s of WW.world.ships) if (deckOK(s, p.nation)) { const d = WW.dist(p.x, p.z, s.x, s.z); if (d < bd) { bd = d; best = s; } }
-    return best && bd / cruise(p) * CRUISE_BURN < Math.max(p.fuel, 0) + reserve(p) ? best : null;
+    return best && inReach(p, bd) ? best : null;
   }
   function divertTo(p, best) {
+    const line = p.carrier?._deck?.lq, i = line ? line.indexOf(p) : -1;
+    if (i >= 0) line.splice(i, 1);
+    p.mTrack = undefined;
     p.carrier = best; p.diverted = (p.diverted || 0) + 1; ST.diverts++;
     if (p.state === 'landing') { p.state = 'return'; p.deckPh = null; }
     if (WW.emit) WW.emit('airOrder', { carrier: best, order: 'divert', plane: p, squadron: p.squadron || null });
@@ -210,5 +218,5 @@ window.WW = window.WW || {};
   function addField(fn) { fields.push(fn); }
   function reset() { for (const k in ST) ST[k] = 0; }
   WW.on('roundStart', reset);
-  WW.airFlight = { climbV, orphan, nearestDeck, divertTo, addField, home, ditchShip, ditchFly, reserve, cruise, CRUISE_BURN, bingo, climbing, opp, stats: ST };
+  WW.airFlight = { climbV, orphan, nearestDeck, inReach, divertTo, addField, home, ditchShip, ditchFly, reserve, cruise, CRUISE_BURN, bingo, climbing, opp, stats: ST };
 })();

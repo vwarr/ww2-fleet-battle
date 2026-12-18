@@ -209,7 +209,7 @@ window.WW = window.WW || {};
       const stack = p.state === 'landing' && p.deckPh === 'marshal', home = p.state === 'return' && !p.nightRecall && WW.dist(p.x, p.z, cv.x, cv.z) < JOIN_R;
       if (!stack && !home) continue;
       if (D) { const i = D.lq.indexOf(p); if (i >= 0) D.lq.splice(i, 1); }
-      p.state = 'transit'; p.deckPh = null; p.lqT = undefined; p.phT = 0; p.target = null; p.wave = null; p.sk = null; p.recall = false; p.foe = null; p.scanT = 0;
+      p.state = 'transit'; p.deckPh = null; p.qKey = p.lqT = undefined; p.phT = 0; p.target = null; p.wave = null; p.sk = null; p.recall = false; p.foe = null; p.scanT = 0;
       p.joined = WW.time.now; ST.joins++;
       if (WW.emit) WW.emit('airOrder', { carrier: cv, order: 'join', plane: p, squadron: p.squadron || null });
     }

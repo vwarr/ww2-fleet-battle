@@ -16,8 +16,9 @@
 //   next strike goes as soon as the deck allows. Sim code: no randomness.
 window.WW = window.WW || {};
 (function () {
-  const WANT = 3, PER_CV = 2, START_T = 20, SEARCH_AGE = 45, CV_GAP = 6, PU_AGE = 45, GO_T = 2; // GO_T: a new strike target -> the strike order in this many s
+  const WANT = 3, PER_CV = 2, START_T = 20, SEARCH_AGE = 45, CV_GAP = 6, GO_T = 2; // GO_T: a new strike target -> the strike order in this many s
   const SHADOW_T = { scout: 70, other: 55 }, STAND = { scout: 80, other: 90 }; // a scout shadows inside its gun-spotting range (intel SPOT 85), outside ships' AA (~70)
+  const REACH = 0.65; // fraction of the chart width for a carrier search leg
   const CAP_KEEP = 150, FTR_R = 85, SWEPT_R = 60, ALT = 30, LOW = 8;
   const ST = { sorties: 0, shadows: 0, breaks: 0, pounces: 0, lost: { out: 0, station: 0, home: 0 }, flown: 0, searched: { USN: new Set(), IJN: new Set() } };
   const claims = new Map(); // who -> { nation, k }
@@ -33,15 +34,31 @@ window.WW = window.WW || {};
     prune();
     const own = claims.get(who), S = B.sectors; // a new claim replaces the old one (and never repeats it)
     claims.delete(who);
-    const taken = new Set(), brg = [], gx = B.axis.x, gz = B.axis.z;
-    for (const [w, c] of claims) if (w !== who && c.nation === nation) { taken.add(c.k); brg.push(Math.atan2(S[c.k].z - gz, S[c.k].x - gx)); }
+    // A plane searches from where it launched. A destroyer leading the
+    // surface force can be halfway across the chart by the second search.
+    const flight = !!who.kind, gx = flight ? x : B.axis.x, gz = flight ? z : B.axis.z;
+    const taken = new Set(), brg = [], W = WW.cfg.MAP_W;
+    // In a prolonged search, keep one flight ranging out while the others
+    // check the gaps close to home. A distant claim by a scout counts too.
+    let reach = who.search === true && B.sweep ? REACH * W : 0;
+    for (const c of claims.values()) {
+      if (c.nation !== nation) continue;
+      const s = S[c.k];
+      taken.add(c.k);
+      brg.push(Math.atan2(s.z - gz, s.x - gx));
+      if (reach && WW.dist(x, z, s.x, s.z) >= reach * 0.8) reach = 0;
+    }
     let best = -1, bs = -1e9;
     for (let k = 0; k < S.length; k++) {
       if (taken.has(k) || (own && own.k === k)) continue;
       const s = S[k], b = Math.atan2(s.z - gz, s.x - gx);
       let sep = Math.PI;
       for (const q of brg) sep = Math.min(sep, Math.abs(WW.angleDiff(q, b)));
-      const v = s.prio - WW.dist(x, z, s.x, s.z) / 6 + 40 * Math.min(1, sep / 0.6);
+      // The commander's sector priority already favors the enemy half early
+      // and widens the search over time. Scale travel cost for aircraft.
+      const distance = WW.dist(x, z, s.x, s.z);
+      const cost = flight ? 60 * Math.abs(distance - reach) / W : distance / 6;
+      const v = s.prio - cost + 40 * Math.min(1, sep / 0.6);
       if (v > bs) { bs = v; best = k; }
     }
     if (best < 0) return null;
@@ -52,10 +69,24 @@ window.WW = window.WW || {};
   // fan legs from (x, z): the claimed sector, deeper along the same bearing, a dogleg across
   function legs(pl) {
     const B = side(pl.nation), sp = claim(pl.nation, pl, pl.x, pl.z); if (!sp || !B) return [];
-    const W = WW.cfg.MAP_W, H = WW.cfg.MAP_H, gx = B.axis.x, gz = B.axis.z, b = Math.atan2(sp.z - gz, sp.x - gx);
+    const W = WW.cfg.MAP_W, H = WW.cfg.MAP_H, gx = pl.x, gz = pl.z, b = Math.atan2(sp.z - gz, sp.x - gx);
     const cl = (x, z) => ({ x: WW.clamp(x, 25, W - 25), z: WW.clamp(z, 25, H - 25) });
-    const far = Math.min(WW.dist(gx, gz, sp.x, sp.z) + 220, 0.8 * W), dog = (pl.id || pl.carrier.id || 0) & 1 ? 0.3 : -0.3;
-    return [cl(sp.x, sp.z), cl(gx + Math.cos(b) * far, gz + Math.sin(b) * far), cl(gx + Math.cos(b + dog) * far * 0.85, gz + Math.sin(b + dog) * far * 0.85)];
+    // Continue through the assigned sector, then sweep across on the way back.
+    // A carrier search flight can reach beyond a near sector on its first leg.
+    const reach = pl.search === true ? REACH * W : 0;
+    const far = WW.clamp(WW.dist(gx, gz, sp.x, sp.z) + 220, reach, 0.9 * W);
+    const end = cl(gx + Math.cos(b) * far, gz + Math.sin(b) * far);
+    const dog = (pl.id || pl.carrier.id || 0) & 1 ? 0.3 : -0.3;
+    const turn = a => cl(gx + Math.cos(a) * far * 0.85, gz + Math.sin(a) * far * 0.85);
+    let leg = turn(b + dog);
+    if (pl.search === true && B.sweep) {
+      // On a long search, turn back over open water if the chart edge
+      // would send the flight down the same narrow strip on the way home.
+      const alt = turn(b - dog);
+      const width = q => Math.abs((q.x - end.x) * Math.sin(b) - (q.z - end.z) * Math.cos(b));
+      if (width(leg) < width(alt) - 1) leg = alt;
+    }
+    return [sp, end, leg];
   }
   function noteSwept(pl) {
     const B = side(pl.nation); if (!B) return;
@@ -105,6 +136,7 @@ window.WW = window.WW || {};
     // break away: a fighter closing, on our tail, or hits taken
     const f = fighterNear(pl, FTR_R);
     if (f || pl.hp < S.hp0 - pl.maxHp * 0.15) {
+      S.hp0 = pl.hp;
       if (S.evT <= 0) ST.breaks++;
       S.evT = 6; S.from = f || S.from;
     }
@@ -138,7 +170,7 @@ window.WW = window.WW || {};
   function shadowContact(pl) {
     if (!WW.intel) return null;
     let best = null, bd = 200;
-    for (const c of WW.intel.enemyShips(pl.nation, { fresh: 6 })) { const d = WW.dist(pl.x, pl.z, c.x, c.z); if (d < bd && !c.unit.submerged) { bd = d; best = c; } }
+    for (const c of WW.intel.enemyShips(pl.nation, { fresh: 6 })) { const d = WW.dist(pl.x, pl.z, c.x, c.z); if (d < bd && !c.unit.isBase && !c.unit.submerged) { bd = d; best = c; } }
     return best;
   }
   function goHome(pl) { pl.state = 'return'; if (pl.srch) pl.srch.phase = 'home'; release(pl); }
@@ -181,7 +213,7 @@ window.WW = window.WW || {};
     if (!pl.legs) { pl.legs = legs(pl); pl.leg = 0; if (!pl.legs.length) { goHome(pl); return; } }
     const w = pl.legs[pl.leg];
     pl.fly(w.x, w.z, ALT, dt, pl.pt.speed * 0.9);
-    if (WW.dist(pl.x, pl.z, w.x, w.z) < 15) { pl.leg++; if (pl.srch) pl.srch.phase = 'station'; if (pl.leg >= pl.legs.length) goHome(pl); }
+    if (WW.dist(pl.x, pl.z, w.x, w.z) < Math.max(15, pl.speed)) { pl.leg++; if (pl.srch) pl.srch.phase = 'station'; if (pl.leg >= pl.legs.length) goHome(pl); }
   }
   function homeStep(pl, dt) { // a searcher flying home: routed round the danger until close to its ship
     const h = pl.carrier, d = WW.dist(pl.x, pl.z, h.x, h.z);
@@ -192,31 +224,34 @@ window.WW = window.WW || {};
   }
 
   // ---------- air boss: launch search flights ----------
-  function searchers(n) {
-    let k = 0;
-    for (const p of WW.world.planes) if (p.alive && p.nation === n && (p.search || p.kind === 'scout') && p.state !== 'return' && p.state !== 'landing' && p.state !== 'rollout' && p.state !== 'alight' && p.state !== 'afloat') k++;
-    return k;
-  }
   function plan(cv, dt) {
     const a = cv.ai, B = side(cv.nation), hg = cv.hangar, rt = WW.game ? WW.game.roundTime : 0;
-    if (!B || !hg) return;
+    if (!B || !hg || !B.groups.carrier.active.includes(cv)) return;
     a.srchT = (a.srchT || 0) - dt;
     const so = WW.fleetCmd.strikeOrder(cv);
     // found (by the search, a patrol, a picket): a carrier that had no strike target strikes as soon as the deck allows
     if (so && so.target && !so.hold && !a.soPrev && a.strikeT > GO_T) a.strikeT = GO_T;
     a.soPrev = !!(so && so.target);
     a.srchWant = rt > START_T && (B.posture === 'search' || B.searchFor > SEARCH_AGE) && !so;
-    // the enemy carrier not on the plot: a PT picket, a submarine or a screen ship found does not end the hunt for it
-    // (Fable audit F28; Midway: the searches went on until the carriers were found). One searcher per carrier.
-    a.cvHunt = !a.srchWant && rt > START_T && !(so && so.target && so.target.type === 'carrier') && !WW.intel.enemyShips(cv.nation).some(c => c.unit && c.unit.alive && !c.unit.sinking && !c.unit.isBase && (WW.intel.typeOf ? WW.intel.typeOf(c) : c.unit.type) === 'carrier');
-    // pursuit (or the enemy about to break, air_ops.js beaten): the enemy's carrier lost (no contact in PU_AGE s): one searcher down its escape route (the sectors in
-    // front of the enemy's home edge get the pursuit priority, fleet_cmd.js), a spare fighter before a bomber
-    const pu = (B.posture === 'pursue' || (WW.airOps.beaten && WW.airOps.beaten(B))) && !WW.intel.enemyShips(cv.nation, { fresh: PU_AGE }).some(c => c.unit && c.unit.alive && c.unit.type === 'carrier');
-    if (!(a.srchWant || pu || a.cvHunt) || a.srchT > 0) return;
+    // A surface sighting or an old carrier report doesn't end the search.
+    // Send one plane to refresh the plot, or a pair when completely blind.
+    a.cvHunt = !a.srchWant && rt > START_T && !WW.airOps.cvKnown(cv.nation, SEARCH_AGE);
+    if (!(a.srchWant || a.cvHunt) || a.srchT > 0) return;
     a.srchT = CV_GAP;
-    const mine = WW.world.planes.filter(p => p.alive && p.carrier === cv && p.search && p.state !== 'return').length + a.queue.filter(q => q.search).length;
-    if (mine >= (a.srchWant ? PER_CV : 1) || searchers(cv.nation) + a.queue.filter(q => q.search).length >= WANT) return;
-    const kind = !a.srchWant && !a.cvHunt && hg.fighter > 2 ? 'fighter' : hg.dive > 0 ? 'dive' : hg.torpedo > 0 ? 'torpedo' : hg.fighter > 3 ? 'fighter' : null;
+    let mine = 0, total = 0;
+    for (const deck of B.groups.carrier.active) {
+      const queued = deck.ai.queue.filter(q => q.search).length;
+      if (deck === cv) mine = queued;
+      total += queued;
+    }
+    for (const p of WW.world.planes) {
+      if (p.nation !== cv.nation || !(p.search || p.kind === 'scout') || done(p)) continue;
+      if (p.carrier === cv && p.search) mine++;
+      total++;
+    }
+    if (mine >= (a.srchWant ? PER_CV : 1) || total >= WANT) return;
+    const pursuit = B.posture === 'pursue' || (WW.airOps.beaten && WW.airOps.beaten(B));
+    const kind = pursuit && hg.fighter > 2 ? 'fighter' : hg.dive > 0 ? 'dive' : hg.torpedo > 0 ? 'torpedo' : hg.fighter > 3 ? 'fighter' : null;
     if (!kind) return;
     a.queue.push({ kind, target: null, search: true });
   }

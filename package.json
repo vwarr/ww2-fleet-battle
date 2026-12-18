@@ -19,6 +19,7 @@
     "test:audio:air": "node tests/audio_air.js",
     "shots": "bash tests/run.sh peek.js",
     "test:ai": "node tests/sim_behaviour.js",
+    "test:carriers": "node tests/carrier_groups.js",
     "test:balance": "node tests/sim_behaviour.js --only balance --seeds 100",
     "balance:ab": "node tests/balance_ab.js",
     "test:rounds": "node tests/sim_rounds.js",
@@ -28,7 +29,7 @@
     "test:lookahead": "bash tests/run.sh lookahead_trace.js --scen standard,carrier_duel --seeds 1,2 --sim 300 --sim2 150",
     "test:highlights": "bash tests/run.sh highlights_test.js --seeds 1,2,3",
     "test:camera": "node tests/camera_cases.js --quick --gate --workers 2",
-    "test:gates": "npm run test:determinism && npm run test:lookahead && npm run test:ai",
+    "test:gates": "npm run test:carriers && npm run test:determinism && npm run test:lookahead && npm run test:ai",
     "get-node": "bash tests/get_node.sh"
   },
   "devDependencies": {

@@ -2,15 +2,10 @@
 // divert to another friendly deck, the marshal stack, the groove, the trap and the taxi forward to the park.
 // - Return: a plane flies to its marshal stack. It diverts to another friendly carrier of the side (never the island
 //   base) when that deck is clearly sooner: nearer, a shorter queue, or its own carrier damaged / burning.
-// - Marshal: racetracks astern of the carrier and out on its quarters (TRACKS, nearest first: a big returning strike
-//   spreads over more ovals, not up), with long straight legs; each plane holds its own level, STACK_DY apart (a
-//   couple of hundred feet at the PLANE_REVIEW 3.3 height scale), at most LEVELS on a track (LEVELS_MAX when every
-//   oval is full). As the stack lands, the lowest plane on a far oval steps across to a nearer one with room. Queue
-//   order: a plane short of fuel first, then the fighters (the CAP lands first), then by the time the plane first
-//   joined a stack (a divert keeps its place in the new queue). The stack moves with the ship.
-// - Groove: in recovery mode the first plane in the queue is cleared to approach (it turns up the wake from wherever
-//   it is on its track; in a deep stack any of the first PICK_N placed), sequenced SEP_S apart by its time to the gate
-//   (etaGate), up to APP_N on the approach leg; traps come about every 6-10 s at speedcal's real pattern speeds. Final: the runway centreline (PD on the drift), wave-off when the deck is foul or the ship swings,
+// - Marshal: pairs of holding patterns on either side of the wake. Each plane flies its own lane. A divert
+//   keeps its place in line, with a head start for tired fighters and planes short of fuel.
+// - Recovery: the deck clears one approach at a time, allowing room for the planes already descending.
+//   Final: follow the runway centreline, wave off when the deck is foul or the ship swings,
 //   bolter past the wires; a wave-off goes back to the head of the stack. Trap: arrestor jolt, then the deck crew
 //   taxis it forward past the barrier, folds it and rearms it (cv.rearm, aircraft.js REARM).
 window.WW = window.WW || {};
@@ -18,26 +13,14 @@ window.WW = window.WW || {};
   if (!WW.airDeck) return;
   const K = WW.airDeck._k, PI = Math.PI;
   const { deckOf, toLocal, lenOf, colFor, newEntry, pack, clearAft, P } = K;
-  const MARSHAL_L = 4.0, LEG = 56, RT = 15, STACK0 = 15, STACK_DY = 2.5; // stack centre (hull lengths astern), leg length, turn radius, lowest level, spacing
-  // Racetracks (TRACKS: along the wake in hull lengths astern, across in u, x the side away from the island; nearest
-  // first), at most LEVELS planes stacked on each: a returning deck-load strike holds as tidy ovals astern and on the
-  // quarters, a few levels high, not as a ring round the ship or a tall column. A plane keeps its track (p.mTrack)
-  // until it steps to a nearer one or is cleared to approach.
-  const LEVELS = 6, LEVELS_MAX = 12, FUEL_LOW = 12;
-  const TRACKS = [[MARSHAL_L, 26], [MARSHAL_L, -66], [7.8, -20], [7.8, 72], [MARSHAL_L, 118], [7.8, -112], [MARSHAL_L, -158], [7.8, 164], [11.6, 26], [11.6, -66]];   // the ovals 90+ u apart
+  const MARSHAL_L = 4.6, LEG = 48, RT = 16, STACK0 = 15, LANES = 4, FUEL_LOW = 12;
+  // Pairs of ovals, in hull lengths astern and game units across. Leave the wake free for approaches.
+  const TRACKS = [[MARSHAL_L, 46], [MARSHAL_L, -46], [8.9, 46], [8.9, -46], [7.8, 128], [7.8, -128],
+    [13.2, 46], [13.2, -46], [12.1, 128], [12.1, -128]];
   const DIVERT_Q = 6;           // a plane this far back in its stack may divert to a sooner deck
   const HOME_R = 110;           // distance at which a returning plane joins the stack (landing state)
-  const GATE_L = 2.7, GROOVE = 60;           // the groove starts GATE_L hull lengths astern (carrier local); the whole stack lies behind it
-  const gate = c => -(c.stats.length || 26) * GATE_L;
-  // placed to go in: far enough astern for its offset from the wake to turn up the groove without overshooting (a
-  // plane out on a quarter oval waits for the aft end of its track)
-  const placed = (c, D, lx, lz) => lx < gate(c) - 10 - 0.8 * Math.max(0, Math.abs(lz - D.run) - 10);
-  // Approach sequencing (balance19): seconds from a carrier-local point to the gate on the approach leg (V_APP, less
-  // most of the ship's way along the wake), SEP_S apart at the gate, at most APP_N on the leg; a stack of DEEP_Q or
-  // more clears any of its first PICK_N placed planes. ~8-10 s a trap in a deep stack: Enterprise and Yorktown ran
-  // ~30-40 s a plane in 1942, / 3.2 on the ship clock.
-  const SEP_S = 4, APP_N = 4, DEEP_Q = 6, PICK_N = 3;
-  const etaGate = (c, D, lx, lz) => Math.hypot(Math.max(0, gate(c) - lx), lz - D.run) / Math.max(4, V_APP - 0.7 * c.speed);
+  const gate = c => -(c.stats.length || 26) * 2.7;
+  const SEP_S = 3.1, APP_N = 4;
   // Pattern speeds (speedcal, 2026-10-19; u/s on the ship clock, 1 u/s ~ 5.71 kn): the marshal ovals at ~110 kn, the
   // approach leg at ~100 kn, the final closing on the deck at CLOSE (u/s over the ship's way: 9 at the ramp ~ 51 kn over
   // the deck, a 1942 ~75 kn approach into ~25-30 kn of wind over the deck; the real ~6-8 is kept a little quicker so the
@@ -57,29 +40,32 @@ window.WW = window.WW || {};
     let s = (i >= 0 ? 0 : d / p.pt.speed) + ahead * TRAP_S + (D.mode === 'launch' ? 10 : 0);
     if (c.hp < c.maxHp * 0.45) s += 60;
     if ((c.fireN || 0) >= 3) s += 45;
-    if (c.deckOut) s += 300;   // holed (ship_deck.js)
     return s;
   }
-  function divert(p) {
-    const own = p.carrier; if (own.isBase || !own.alive) return;
-    let best = own, bs = deckScore(p, own) - 12;  // a margin: stay with your own ship unless the other is clearly sooner
+  function earlierDeck(p, repair = 0) {
+    const own = p.carrier;
+    let best = null, bs = deckScore(p, own) + repair - 12;  // leave only for a clear improvement
     for (const s of WW.world.ships) {
       if (s === own || !s.alive || s.sinking || s.isBase || s.type !== 'carrier' || !s.hangar || s.nation !== p.nation || s.deckOut) continue;
-      const v = deckScore(p, s); if (v < bs) { bs = v; best = s; }
+      const v = deckScore(p, s);
+      if (v < bs && WW.airFlight.inReach(p, WW.dist(p.x, p.z, s.x, s.z))) { bs = v; best = s; }
     }
-    if (best === own) return false;
-    const D = own._deck; if (D) { const i = D.lq.indexOf(p); if (i >= 0) D.lq.splice(i, 1); }
-    p.carrier = best; p.diverted = (p.diverted || 0) + 1; RS.diverts++;
+    return best;
+  }
+  function divert(p) {
+    // ship_deck.js decides whether to wait for repairs or leave a closed deck.
+    const own = p.carrier; if (own.isBase || !own.alive || own.deckOut) return false;
+    const best = earlierDeck(p);
+    if (!best) return false;
+    WW.airFlight.divertTo(p, best);
+    RS.diverts++;
     if (WW.airBoss) WW.airBoss.stats.diverts++;
-    if (WW.emit) WW.emit('airOrder', { carrier: best, order: 'divert', plane: p, squadron: p.squadron || null });
     return true;
   }
   // The marshal stack's centre in carrier-local coordinates.
   function stackAt(c, D, k) { const T = TRACKS[k || 0]; return [-(c.stats.length || 26) * T[0], -D.s * T[1]]; }
-  // Into the stack: the nearest track with room (else the emptiest); the queue place by rank (short of fuel, fighters,
-  // bombers) and then by when the plane first joined a stack (p.qKey: kept through a divert).
-  const rank = q => (q.fuel < FUEL_LOW ? 0 : q.kind === 'fighter' ? 1 : 2);
-  function counts(D) { const n = TRACKS.map(() => 0); for (const q of D.lq) if (q.deckPh === 'marshal' && q.mTrack !== undefined) n[q.mTrack]++; return n; }
+  // A finite priority bonus means newly returning fighters cannot keep cutting in front of the same bomber.
+  const priority = q => q.qKey - (q.fuel < FUEL_LOW ? 60 : q.kind === 'fighter' ? 15 : 0);
   // the ovals under a known enemy heavy ship's flak (an enemy gun line near the carrier): none of the stack there
   // while another oval is clear (sanity P9). Per deck, re-plotted every 2 s.
   function flakTracks(D) {
@@ -97,22 +83,72 @@ window.WW = window.WW || {};
   function enter(p, D) {
     if (D.lq.indexOf(p) >= 0) return;
     if (p.qKey === undefined) p.qKey = WW.time.now;
-    const n = counts(D), fk = flakTracks(D);
-    let k = n.findIndex((v, i) => v < LEVELS && !fk[i]); if (k < 0) k = n.findIndex((v, i) => v < LEVELS_MAX && !fk[i]); if (k < 0) k = n.indexOf(Math.min(...n));
-    p.mTrack = k;
-    const r = rank(p);
-    let i = D.lq.findIndex(q => q.deckPh === 'marshal' && (rank(q) > r || (rank(q) === r && q.qKey > p.qKey)));
+    p.mTrack = undefined;
+    const i0 = priority(p);
+    let i = D.lq.findIndex(q => q.deckPh === 'marshal' && priority(q) > i0);
     if (i < 0) i = D.lq.length;
     D.lq.splice(i, 0, p);
     if (p.diverted && i < D.lq.length - 1) RS.keptPlace++;
   }
-  // the lowest plane of its oval steps across to a nearer oval with room (the stack drains toward the ship)
-  function stepIn(p, D) {
-    if (WW.time.now < (p.mStepAt || 0)) return;
-    p.mStepAt = WW.time.now + 2;
-    for (const q of D.lq) { if (q === p) break; if (q.deckPh === 'marshal' && q.mTrack === p.mTrack) return; }
-    const n = counts(D), fk = flakTracks(D);
-    for (let k = 0; k < p.mTrack; k++) if (n[k] < LEVELS && !fk[k]) { p.mTrack = k; RS.steps++; return; }
+  // Assign lanes once per deck. Fill both sides before using the next pair of ovals. Keep a plane on
+  // its track until it opens its approach, the track is unsafe or there is space to step in a full pair.
+  function assignTracks(D) {
+    const n = TRACKS.map(() => 0), fk = flakTracks(D);
+    for (const q of D.lq) if (q.deckPh === 'marshal' && q.mTrack !== undefined) n[q.mTrack]++;
+    for (const p of D.lq) {
+      if (p.deckPh !== 'marshal') continue;
+      const old = p.mTrack;
+      if (old !== undefined) n[old]--;
+      let best = -1;
+      for (let i = 0; i < n.length; i += 2) {
+        if (!fk[i] && (best < 0 || n[i] < n[best])) best = i;
+        if (!fk[i + 1] && (best < 0 || n[i + 1] < n[best])) best = i + 1;
+        if (best >= 0 && n[best] < LANES) break;
+      }
+      const nearer = Math.floor(best / 2) < Math.floor(old / 2) && n[best] < LANES;
+      if (old === undefined || fk[old] || nearer) {
+        if (old !== undefined) { if (fk[old]) RS.flakSteps++; else RS.steps++; }
+        p.mTrack = best;
+      }
+      n[p.mTrack]++;
+    }
+    n.fill(0);
+    for (const p of D.lq) if (p.deckPh === 'marshal') p.mLane = n[p.mTrack]++;
+  }
+
+  // Choose once for the whole queue, before any of this tick's planes move. Estimate the remaining
+  // approach including the turn onto the centreline. An aircraft already going round stays out of the way.
+  function sequence(D) {
+    const now = WW.time.now, c = D.c;
+    if (!D.lq.length || now < D.nextCheck) return;
+    D.nextCheck = now + 0.2;
+    assignTracks(D);
+    if (D.mode !== 'recover' || D.closing || D.blk > D.cols.length * D.doc.crews || now < D.nextApproach) return;
+    if (Math.abs(c.turnRate) > 0.1) return;
+    const eta = (x, z) => Math.hypot(D.k.tdX - x, (z - D.run) * 1.25) / Math.max(5, V_APP - c.speed);
+    const arrivals = [];
+    for (const q of D.lq) {
+      if (q.deckPh !== 'app' && q.deckPh !== 'final') continue;
+      if (arrivals.length + 1 >= APP_N) return;
+      const [x, z] = toLocal(c, q.x, q.z);
+      arrivals.push(eta(x, z));
+    }
+    let pick, best = Infinity, checked = 0;
+    for (const p of D.lq) {
+      if (p.deckPh !== 'marshal') continue;
+      // Limit overtaking to one pair of circuits. Otherwise distant arrivals
+      // can always queue behind a long approach and lock out the inner lane.
+      if (++checked > 2 * LANES) break;
+      const [x, z] = toLocal(c, p.x, p.z), side = D.run - z;
+      if (x > gate(c) - 8 - 0.65 * Math.abs(side)) continue;
+      const turn = Math.abs(WW.angleDiff(p.heading, c.heading + Math.atan2(side, D.k.tdX - x)));
+      const arrival = eta(x, z);
+      if (turn > 2.5 || arrivals.some(t => Math.abs(t - arrival) < SEP_S)) continue;
+      const wait = now - p.lqT;
+      const score = arrival + turn * 2 + checked * 1.3 - Math.max(0, wait - 80) * 0.25;
+      if (score < best) { pick = p; best = score; }
+    }
+    if (pick) { pick.deckPh = 'app'; pick.phT = 0; D.nextApproach = now + 1.8; }
   }
   // The way home round the heavy flak (2.2 x aa.range, combat_aa.js) of a known enemy battleship, cruiser or carrier
   // that lies across it: a point abeam of the ship, on the plane's side, just outside the flak. Re-plotted every 2 s.
@@ -159,50 +195,40 @@ window.WW = window.WW || {};
     p.phT = (p.phT || 0) + dt;
     const to = (ax, az, alt, spd, rate) => { const w = c.toWorld(ax, az); return p.fly(w[0], w[1], alt, dt, spd, rate); };
     switch (p.deckPh) {
-      case 'marshal': default: { // hold a level of the stack astern; the lowest waiting plane is cleared first
+      case 'marshal': default: {
         p.deckPh = 'marshal';
-        // a deep stack (balance19): any of the first PICK_N placed planes may go in, so the one at the aft end of its oval
-        // goes while the head of the queue swings round the far end of a distant one
-        const pickN = D.lq.length >= DEEP_Q ? PICK_N : 1;
-        let lvl = 0, ahead = null, inApp = false, nPlaced = 0;   // nPlaced: planes before it in the queue placed to go in
-        for (const q of D.lq) {
-          if (q === p) break;
-          if (q.deckPh === 'marshal') { const Q = toLocal(c, q.x, q.z); if (placed(c, D, Q[0], Q[1])) nPlaced++; if (q.mTrack === p.mTrack) lvl++; }   // the first in the queue placed astern goes first; levels per track
-          else if (q.deckPh === 'final') ahead = q;
-        }
-        const first = nPlaced < pickN;
-        // Sequenced by the time to the gate (balance19): it goes in when it would reach the gate SEP_S after or before
-        // every plane already on the approach leg (at most APP_N there, never two side by side). Before, a second plane
-        // waited until the first was within 40 u of the gate: from the outer ovals one trap took 20-40 s, and a returning
-        // deck-load strike circled for minutes (a 50-plane stack, ~70 planes aloft over one deck).
-        let nApp = 0; const myEta = etaGate(c, D, lx, lz);
-        for (const q of D.lq) if (q !== p && q.deckPh === 'app') {
-          nApp++; const Q = toLocal(c, q.x, q.z);
-          if (nApp >= APP_N || WW.dist(q.x, q.z, p.x, p.z) < 35 || myEta < etaGate(c, D, Q[0], Q[1]) + SEP_S) inApp = true;
-        }
-        if (p.mTrack === undefined) p.mTrack = 0;
-        // well back in a long queue: another deck of the side clearly sooner takes it (its place by p.qKey goes with it)
         p.dvT = (p.dvT || 0) - dt;
-        if (p.dvT <= 0) { p.dvT = 5; if (D.lq.indexOf(p) >= DIVERT_Q && (!p.diverted || p.diverted < 2) && divert(p)) { p.state = 'return'; p.deckPh = null; p.mTrack = undefined; RS.stackDiverts++; return; } }
-        if (flakTracks(D)[p.mTrack] && WW.time.now >= (p.mStepAt || 0)) {   // its oval under enemy flak: across to a clear one
-          p.mStepAt = WW.time.now + 2;
-          const n = counts(D), fk = D.fk; let k = n.findIndex((v, i) => v < LEVELS && !fk[i]); if (k < 0) k = n.findIndex((v, i) => v < LEVELS_MAX && !fk[i]);
-          if (k >= 0) { p.mTrack = k; RS.flakSteps++; }
-        } else if (p.mTrack > 0) stepIn(p, D);
-        const m = stackAt(c, D, p.mTrack), u = lx - m[0], v = (lz - m[1]) * ps, t = trackPoint(u, v, 22, RT);
-        to(m[0] + t[0], m[1] + t[1] * ps, STACK0 + STACK_DY * Math.min(lvl, LEVELS_MAX - 1), Math.min(p.pt.speed * 0.7, V_PATTERN), 1.5);
-        const groove = !ahead || (D.k.tdX - toLocal(c, ahead.x, ahead.z)[0]) < GROOVE;   // the plane ahead is well into its final
-        // the lowest plane placed to go in (a wave-off still up ahead lets the next one through first)
-        // (not while the handlers are still pushing the deck spot out of the landing area: air_deck.js D.blk: no more than its crews can have under way at once, clear within the approach)
-        if (first && D.mode === 'recover' && !D.closing && !inApp && groove && !(D.blk > D.cols.length * D.doc.crews) && placed(c, D, lx, lz)) { p.deckPh = 'app'; p.phT = 0; }   // the app leg turns it up the wake from wherever it is on the racetrack
+        if (p.dvT <= 0) {
+          p.dvT = 5;
+          if (D.lq.indexOf(p) >= DIVERT_Q && (p.diverted || 0) < 2 && divert(p)) {
+            p.state = 'return'; p.deckPh = null; p.mTrack = undefined; RS.stackDiverts++; return;
+          }
+        }
+        const m = stackAt(c, D, p.mTrack), sign = Math.sign(m[1]), lane = p.mLane || 0;
+        // Fly forward on the inside leg on either side of the ship. Nested, staggered turns keep
+        // squadron mates separated horizontally even when they join at the same point in the circuit.
+        const radius = RT + (lane % LANES) * 4;
+        const t = trackPoint(lx - m[0], (lz - m[1]) * sign, radius * 1.1, radius);
+        to(m[0] + t[0], m[1] + t[1] * sign, STACK0 + 2 * Math.min(lane, 8), Math.min(p.pt.speed * 0.7, V_PATTERN), 1.5);
         break;
       }
-      case 'app': // straight in from astern (the stack lies behind the gate) onto the centreline, descending to the groove
-        if (D.mode !== 'recover') { p.deckPh = 'marshal'; p.phT = 0; break; }
-        to(Math.min(lx + Math.max(30, 1.3 * Math.abs(lz - D.run)), D.k.tdX - 12), D.run, 7, Math.min(p.pt.speed, V_APP) * (lx < gate(c) - 15 ? 1 : 0.85), 1.8);        // a point up the centreline ahead of it
-        if (lx > D.k.tdX - 15) { p.deckPh = 'marshal'; p.phT = 0; RS.why.overshoot = (RS.why.overshoot || 0) + 1; break; }          // overshot the groove: round again from the stack
-        if ((lx > gate(c) && lx < D.k.tdX - 15 && Math.abs(lz - D.run) < 6 && Math.abs(WW.angleDiff(p.heading, c.heading)) < 0.6) || p.phT > 25) { RS.appT = (RS.appT || 0) + p.phT; RS.appN = (RS.appN || 0) + 1; p.deckPh = 'final'; p.phT = 0; p._lz = undefined; }
+      case 'app': {
+        // A carrier may turn away while the plane is descending. Never force an
+        // unaligned plane onto final, even if its original approach time is up.
+        if (D.mode !== 'recover' || lx > D.k.tdX - 15 || p.phT > 32) {
+          if (D.mode === 'recover') RS.why.overshoot = (RS.why.overshoot || 0) + 1;
+          p.deckPh = 'marshal'; p.phT = 0;
+          break;
+        }
+        const offset = Math.abs(lz - D.run);
+        const aim = Math.min(lx + Math.max(30, 1.3 * offset), D.k.tdX - 12);
+        to(aim, D.run, 7, Math.min(p.pt.speed, V_APP) * (lx < gate(c) - 15 ? 1 : 0.85), 1.8);
+        if (lx > gate(c) && offset < 6 && Math.abs(WW.angleDiff(p.heading, c.heading)) < 0.6) {
+          RS.appT = (RS.appT || 0) + p.phT; RS.appN = (RS.appN || 0) + 1;
+          p.deckPh = 'final'; p.phT = 0; p._lz = undefined;
+        }
         break;
+      }
       case 'final': {
         const vlz = dt > 0 && p._lz !== undefined ? (lz - p._lz) / dt : 0; p._lz = lz; // fly the runway centreline (PD on the drift)
         p.turnTo(c.heading - WW.clamp((lz - D.run) * 0.15 + vlz * 0.12, -0.8, 0.8), dt, 2.2);
@@ -271,5 +297,5 @@ window.WW = window.WW || {};
   }
 
   WW.on('roundStart', () => { for (const k in RS) RS[k] = 0; RS.why = {}; });
-  Object.assign(WW.airDeck, { goHome, landing, trap, rollout, receive, recovery: RS, MARSHAL_L });
+  Object.assign(WW.airDeck, { goHome, earlierDeck, sequence, landing, trap, rollout, receive, recovery: RS, MARSHAL_L });
 })();

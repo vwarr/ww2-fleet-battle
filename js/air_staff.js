@@ -27,7 +27,7 @@
 //    knows of is crippled or proven bare (a strike of ours went in over it and met no fighters: its PRIOR goes too; or
 //    its flight deck seen wrecked for good by our planes, ship_deck.js knownWrecked: Shokaku at Coral Sea).
 //    Then the strikes go in packets (a division of PACKET_DIV on a small ship, a squadron of PACKET_SQN on a heavy one),
-//    the CAP shrinks to one standing section (ai_carrier.js capWanted) and the pursuit reserve goes (air_boss.js).
+//    the CAP shrinks to one standing section (air_ops.js capWanted) and the pursuit reserve goes (air_boss.js).
 // Events: 'airOrder' { carrier, order: 'breakOff' | 'mauled', wave?, n? }; 'admiralOrder' order 'airDefensive'.
 window.WW = window.WW || {};
 (function () {
@@ -241,6 +241,9 @@ window.WW = window.WW || {};
   // a strike plane still committed: outbound or in the attack (a bomber armed; an escort with its strike), not one
   // homebound or in the landing pattern (dropped() leaves p.target set, so the target alone is not the test)
   const outbound = p => p.target && !p.search && p.kind !== 'scout' && (p.state === 'transit' || p.state === 'attack') && (p.kind === 'fighter' || p.ordnance);
+  // After heavy losses the staff only sends a division. The fleet commander
+  // uses the same ceiling when deciding if the carriers can keep fighting.
+  const wingLimit = cv => cv.ai?.led?.mauled ? PACKET_DIV : Infinity;
 
   // ---------- the enemy air group spent ----------
   // a drop of ours near an enemy carrier with no fighter seen there: that carrier has nothing left to fly
@@ -248,7 +251,7 @@ window.WW = window.WW || {};
     const n = p.nation, M = mem[n], now = WW.time.now;
     if (!WW.intel || !p.carrier || p.carrier.isBase) return;
     for (const c of WW.intel.enemyShips(n)) {
-      const u = c.unit; if (!u || !u.alive || u.isBase || u.type !== 'carrier' || WW.dist2(c.x, c.z, p.x, p.z) > BARE_R * BARE_R) continue;
+      const u = c.unit; if (!u || !u.alive || u.isBase || WW.intel.typeOf(c) !== 'carrier' || WW.dist2(c.x, c.z, p.x, p.z) > BARE_R * BARE_R) continue;
       let f = 0; if (M) M.forEach(e => { if (now - e.t < 45 && WW.dist2(e.x, e.z, c.x, c.z) < EST_R * EST_R) f++; });
       if (f < SPENT_F && now - (seenAir[n] || -1e9) > 20) (bare[n] || (bare[n] = new Set())).add(u);
     }
@@ -258,8 +261,8 @@ window.WW = window.WW || {};
     const now = WW.time.now; if (!WW.game || WW.game.roundTime < 90 || now - (seenAir[n] === undefined ? -1e9 : seenAir[n]) < SPENT_T) return false;
     const b = ebase(n); if (b && WW.islandBase.runwayOpen() && b.hangar && b.hangar.fighter + b.hangar.dive + b.hangar.torpedo > 0) return false;
     if (WW.intel) for (const c of WW.intel.enemyShips(n)) {
-      const u = c.unit; if (!u || !u.alive || u.sinking || u.isBase || u.type !== 'carrier') continue;
-      if (u.hp < WW.fleetGroups.CRIP * u.maxHp) continue;   // crippled: its deck is out
+      const u = c.unit; if (!u || !u.alive || u.sinking || u.isBase || WW.intel.typeOf(c) !== 'carrier') continue;
+      if (WW.fleetCmd.seenHp(n, u) < WW.fleetGroups.CRIP) continue;
       if (!(bare[n] && bare[n].has(u)) && !seenWrecked(n, u)) return false;
     }
     return true;
@@ -271,16 +274,34 @@ window.WW = window.WW || {};
   function size(cv, tgt, o) {
     if (!TUNE.size) { const J = judge(cv, true); if (WW.emit) WW.emit('airPlan', { carrier: cv, target: tgt, nb: o.nd + o.nt, esc: o.esc, capE: capEst(cv.nation, tgt.x, tgt.z), lastLoss: J.last ? J.lastLoss : null, lastN: J.last ? J.last.n : 0, mauled: false }); return o; }   // A/B: the ledger read, nothing changed
     const n = cv.nation, D = doc(n), S = sideOf(n), J = judge(cv), Lg = led(cv), B = WW.fleetCmd && WW.fleetCmd.side(n);
-    const urgent = tgt.type === 'carrier' || (B && (B.posture === 'pursue' || B.defend.some(q => q.carrier === cv && q.enemy === tgt)));
-    const spent = airSpent(n), heavy = !tgt.isBase && HEAVY[tgt.type], late = WW.dayNight && WW.dayNight.lightLeft && WW.dayNight.lightLeft() < 150;   // the last strike of the day
+    const contact = WW.intel && WW.intel.known(n, tgt);
+    const type = contact ? WW.intel.typeOf(contact) : tgt.type;
+    const self = B && B.defend.some(q => q.carrier === cv && q.enemy === tgt);
+    const urgent = type === 'carrier' || self || (B && B.posture === 'pursue');
+    const spent = airSpent(n), heavy = !tgt.isBase && HEAVY[type], late = WW.dayNight && WW.dayNight.lightLeft && WW.dayNight.lightLeft() < 150;   // the last strike of the day
     if (Lg.mauled && !urgent && !(heavy && (spent || late))) { ST.waits++; return null; }   // a mauled group: carriers only, or a division on a heavy ship once the enemy air is gone (or late)
     // a heavy loss on the last strike: learn (more escorts) and send a smaller one
     if (J.last && !J.last.judged) { J.last.judged = true; if (J.lastLoss >= 0.3 && J.last.esc < J.last.n * 0.6) { S.escK = Math.min(1.8, S.escK + D.learn); ST.learned++; } }
     let { nd, nt, esc } = o, nb = nd + nt;
-    const kt = WW.intel && WW.intel.known(n, tgt) || tgt, capE = capEst(n, kt.x, kt.z), wingF = cv.wingF || 0, hg = cv.hangar;
+    const kt = contact || tgt, capE = capEst(n, kt.x, kt.z), wingF = cv.wingF || 0, hg = cv.hangar;
     // the CAP stays: capHold of the air group's fighters (more when mauled) is not for escorting
-    let capUp = 0, out = 0, queued = 0;
-    for (const p of WW.world.planes) if (p.alive && p.carrier === cv && p.state !== 'takeoff') { if (p.kind === 'fighter' && !p.target && !p.search) capUp++; if (outbound(p)) out++; }
+    let capUp = 0, out = 0, queued = 0, home = 0;
+    for (const p of WW.world.planes) {
+      if (!p.alive || p.carrier !== cv || p.state === 'takeoff' || p.state === 'rollout') continue;
+      // Count the pull-out too. These planes need landing slots as soon as
+      // they finish the pass, even before they switch to the return state.
+      if (p.state === 'return' || p.state === 'landing' ||
+          (p.state === 'attack' && p.kind !== 'fighter' && !p.ordnance)) home++;
+      else if (p.kind === 'fighter' && !p.target && !p.search) capUp++;
+      else if (outbound(p)) out++;
+    }
+    // Let the current arrivals finish. A launch window opened in the middle of a
+    // long recovery can close again with half the group still on the deck.
+    const deck = cv._deck;
+    if (!self && (home >= DECK_Q || (deck?.mode === 'recover' && deck.lq.length >= 3))) {
+      ST.deckHolds++;
+      return null;
+    }
     for (const q of cv.ai.queue) if (q.target) queued++;
     const hold = Math.round(wingF * (Lg.mauled ? 0.6 : D.capHold));
     const cs = WW.airOps ? WW.airOps.capState(cv) : { on: capUp, coming: 0 }, cw = WW.airOps ? WW.airOps.capWanted(cv) : 0;
@@ -290,7 +311,7 @@ window.WW = window.WW || {};
     if (want > esc) ST.escUp++;
     esc = Math.min(Math.max(esc, want), escMax, Math.max(avail, Math.min(esc, 2)), hg.fighter);
     // the load for the target: a part load for a small ship; within bpe bombers per escort against a strong CAP
-    let cap = Math.max(MIN_B, Math.round(KEEP_B * 2 * (SIZE_K[tgt.isBase ? 'base' : tgt.type] || 1)));
+    let cap = Math.max(MIN_B, Math.round(KEEP_B * 2 * (SIZE_K[tgt.isBase ? 'base' : type] || 1)));
     if (capE >= 4) {
       // too thin an escort for the CAP expected: hold the strike for fighters to come back and land (ESC_WAIT s, a carrier
       // or self-defence target a third of it), then go: a coordinated, escorted strike, not a stream of small ones
@@ -299,24 +320,23 @@ window.WW = window.WW || {};
       cap = Math.min(cap, Math.max(MIN_B, Math.round(cap * 0.6), Math.round(esc * D.bpe)));
     }
     cv.ai.escWait = 0; cv.ai.capE = capE;
-    const self = B && B.defend.some(q => q.carrier === cv && q.enemy === tgt);   // an enemy ship closing on this carrier: everything that can go
     if (spent && !tgt.isBase) {   // no enemy air: packets, one after another (a steady stream home, not a 100-plane recovery)
       if (!self) { cap = Math.min(cap, heavy && !Lg.mauled ? PACKET_SQN : PACKET_DIV); ST.packets++; }
       esc = 0;   // and no escort: there is nothing to escort against
-      // the deck turns round what comes home first: the next packet goes when it and the planes on their way home fit
-      // one recovery of DECK_Q (the stack never builds past a squadron)
-      let home = 0; for (const p of WW.world.planes) if (p.alive && p.carrier === cv && (p.state === 'return' || p.state === 'landing')) home++;
-      if (!self && DECK_Q - home < MIN_B) { ST.deckHolds++; return null; }
-      if (!self) cap = Math.min(cap, DECK_Q - home);
     }
-    else if (Lg.mauled) cap = Math.min(cap, PACKET_DIV);
-    // a destroyer or PT boat while a carrier, battleship or cruiser is known afloat (self-defence, the pursuit): a
-    // division, not the deck load (Fable audit F4)
-    if (tgt.type === 'submarine') { cap = Math.min(cap, PACKET_DIV); ST.smallDiv++; }   // a surfaced submarine: a division at most
-    else if (!self && !tgt.isBase && (tgt.type === 'destroyer' || tgt.type === 'pt') && WW.fleetCmd && WW.fleetCmd.bigFoe && WW.fleetCmd.bigFoe(n)) { cap = Math.min(cap, PACKET_DIV); ST.smallDiv++; }
+    cap = Math.min(cap, wingLimit(cv));
+    // A small contact takes one division. With no fighter opposition expected,
+    // one escort element can cover it. A direct threat still gets a full response.
+    if (type === 'submarine' || (!self && !tgt.isBase && (type === 'destroyer' || type === 'pt'))) {
+      cap = Math.min(cap, PACKET_DIV);
+      if (capE < 1) esc = Math.min(esc, n === 'IJN' ? 3 : 2);
+      ST.smallDiv++;
+    }
     if (J.lastLoss >= LOSS_HEAVY && !J.last.cut) { J.last.cut = true; cap = Math.min(cap, Math.max(MIN_B, Math.round(J.last.n * (1.2 - J.lastLoss)))); ST.cuts++; }   // smaller than the strike that was mauled
-    // the commitment ceiling: strike planes out at once (bombers and escorts) within commit x the air group
-    const room = Math.round((cv.wingN || 60) * D.commit * (urgent ? 1.15 : 1)) - out - queued;
+    // The deck must take this load back, too. Leave room for the previous wave until it actually lands.
+    // Patrols and emergency launches are handled separately by the air boss.
+    const cycle = spent && !tgt.isBase && !self ? DECK_Q : DECK_Q * 2 + (urgent ? PACKET_DIV : 0);
+    const room = Math.min(cycle - home, Math.round((cv.wingN || 60) * D.commit * (urgent ? 1.15 : 1))) - out - queued;
     if (room < MIN_B + 1) { ST.commitHolds++; return null; }
     nb = Math.min(nb, cap);
     if (nb + esc > room) { const k = room / (nb + esc); nb = Math.max(MIN_B, Math.floor(nb * k)); esc = Math.max(0, Math.min(esc, room - nb)); ST.commitHolds++; }
@@ -353,7 +373,8 @@ window.WW = window.WW || {};
     if (WW.intel) for (const c of WW.intel.enemyPlanes(w.nation)) { const u = c.unit; if (u && u.alive && u.kind === 'fighter' && WW.dist2(c.x, c.z, w.x, w.z) < 110 * 110) F++; }
     for (const p of w.members) if (p.alive && p.kind === 'fighter' && p.state !== 'return' && WW.dist2(p.x, p.z, w.x, w.z) < 130 * 130) E++;
     const loss = 1 - B.length / Math.max(1, w.led.n), pr = WW.strike.press ? WW.strike.press(B[0]) : 1;
-    const tk = w.target && w.target.type === 'carrier' ? 0.1 : 0, bk = doc(w.nation).brk || 1;
+    const track = WW.intel.known(w.nation, w.target) || w.report;
+    const tk = track && track.unit === w.target && WW.intel.typeOf(track) === 'carrier' ? 0.1 : 0, bk = doc(w.nation).brk || 1;
     if (F < (1.5 + 1.5 * pr) * bk * (E + 1) || loss < (0.15 + 0.25 * pr) * bk + tk) return false;
     for (const p of B) { p.dropped(); p.state = 'return'; p.foe = null; p.sk = null; p.target = null; }
     w.done = true; ST.breakOffs++;
@@ -377,5 +398,5 @@ window.WW = window.WW || {};
   WW.on('waveGo', e => { try { waveGo(e); } catch (er) { console.error('staff', er); } });
   if (WW.air) { const u0 = WW.air.update; WW.air.update = function (dt) { const r = u0.apply(this, arguments); try { remember(dt); } catch (e) { console.error('staff', e); } return r; }; }
   const provenBare = (n, u) => !!(bare[n] && bare[n].has(u)) || seenWrecked(n, u);   // a strike of n's went in over enemy carrier u and met no fighters
-  WW.staff = { TUNE, capEst, airSpent, provenBare, outbound, raidsAt, steer, plan, size, tempoK, baseK, breakOff, seeK, judge, stats: ST, DOC, _mem: () => mem };
+  WW.staff = { TUNE, capEst, airSpent, provenBare, outbound, wingLimit, raidsAt, steer, plan, size, tempoK, baseK, breakOff, seeK, judge, stats: ST, DOC, _mem: () => mem };
 })();

@@ -10,7 +10,6 @@ window.WW = window.WW || {};
   const HOLD_MAX = 30;         // a strike waits at most this long for a raid to clear
   const MIN_B = 4;             // bombers for a strike (fewer: they join the next one, unless no more are coming)
   const RETRY = 2;             // s between strike checks while nothing can go
-  const CV_AGE = 120;          // a carrier contact this fresh draws the strike (Midway: the carriers first)
   const ETA = { form: 40, v: 21, attack: 30, launch: 0.9, trap: 7 };   // orderStrike's sunset sum: s, u/s, s, s per plane off, s per plane aboard (the measured recovery rate, wave-offs and launch windows included)
   const LOADS = 2;             // deck loads per strike (toy group): the spotted load, then one more up the elevators while it forms up
   const ESCORT_FRAC = { IJN: 0.3, USN: 0.15 }; // escort floor per bomber (doctrine escortFrac overrides)
@@ -30,7 +29,7 @@ window.WW = window.WW || {};
     if (!F || !base || ship.type !== 'carrier' || !(k > 0)) return base;
     const g = {};
     for (const kind of ['fighter', 'dive', 'torpedo']) g[kind] = Math.round(base[kind] + (F[kind] - base[kind]) * Math.min(1, k));
-    ship.wingF = g.fighter;   // the CAP scales with it (ai_carrier.js capWanted)
+    ship.wingF = g.fighter;   // the CAP scales with it (air_ops.js capWanted)
     ship.wingN = g.fighter + g.dive + g.torpedo;   // deck room for a divert (land_air.js deckRoom)
     return g;
   }
@@ -48,22 +47,12 @@ window.WW = window.WW || {};
   // with them: they sit in cv.rearm, the deck load ship_fires.js reads; cv.deckRearmUntil) and goes with the next strike.
   const RSV_MAX = 110, REARM = 20;
   const RS = { held: 0, launches: 0, rearmed: 0, targets: {} };
-  function cvContact(n, x, z) {  // the nearest fresh enemy carrier contact (not the island base)
-    if (!WW.intel) return null;
-    let best = null, bd = 1e9;
-    for (const c of WW.intel.enemyShips(n, { fresh: CV_AGE })) {
-      const u = c.unit;
-      if (!u || !u.alive || u.sinking || u.isBase || (WW.intel.typeOf ? WW.intel.typeOf(c) : u.type) !== 'carrier') continue;
-      const d = WW.dist(x, z, c.x, c.z); if (d < bd) { bd = d; best = u; }
-    }
-    return best;
-  }
-  const cvKnown = n => WW.intel && WW.intel.enemyShips(n, { fresh: 90 }).some(c => c.unit && c.unit.alive && c.unit.type === 'carrier');
   function reserveHold(cv, tgt) {   // bombers to hold back from this strike: { dive, torpedo }
     const a = cv.ai, d = WW.fleetCmd && WW.fleetCmd.doctrine ? WW.fleetCmd.doctrine(cv.nation) : null, now = WW.time.now;
     const frac = d ? d.reserveFrac || 0 : 0, none = { dive: 0, torpedo: 0 };
-    if (a.rsv && (tgt.type === 'carrier' || cvKnown(cv.nation))) { RS.launches++; RS.targets[tgt.type] = (RS.targets[tgt.type] || 0) + 1; a.rsv = null; a.rsvGo = true; return none; }
-    if (!frac || tgt.type === 'carrier' || cvKnown(cv.nation)) return none;
+    const known = O().cvKnown(cv.nation);
+    if (a.rsv && known) { RS.launches++; RS.targets[tgt.type] = (RS.targets[tgt.type] || 0) + 1; a.rsv = null; a.rsvGo = true; return none; }
+    if (!frac || known) return none;
     const r = a.rsv || (a.rsv = { t0: now, rearmT: 0 });
     if (!a.rsvHeld) { a.rsvHeld = true; RS.held++; }
     if (now - r.t0 > RSV_MAX) {
@@ -80,7 +69,7 @@ window.WW = window.WW || {};
   function reserveTick(cv) {        // a carrier sighted while the reserve is held: strike now
     const a = cv.ai; if (!a.rsv || a.strikeT <= 1) return;
     const so = WW.fleetCmd && WW.fleetCmd.strikeOrder ? WW.fleetCmd.strikeOrder(cv) : null;
-    if ((so && so.target && so.target.type === 'carrier') || cvContact(cv.nation, cv.x, cv.z) || (a.rsv.rearmT && WW.time.now >= a.rsv.rearmT)) a.strikeT = 1;
+    if ((so && so.deck) || (a.rsv.rearmT && WW.time.now >= a.rsv.rearmT)) a.strikeT = 1;
   }
 
   // ---------- the pursuit reserve (the follow-up strike on a beaten fleet) ----------
@@ -99,7 +88,11 @@ window.WW = window.WW || {};
   function beaten(B) {
     if (B.posture === 'pursue') return 'pursue';
     if (!(B.foeTons > 0) || B.foeFit >= WAVER * B.foeTons) return null;
-    for (const c of WW.intel.enemyShips(B.nation, { fresh: 60 })) { const u = c.unit; if (u && u.alive && !u.isBase && (u.type === 'carrier' || (WW.endgameAI && u.stats.guns.length && WW.endgameAI.isCripple(u)))) return 'waver'; }
+    for (const c of WW.intel.enemyShips(B.nation, { fresh: 60 })) {
+      const u = c.unit;
+      if (!u || !u.alive || u.isBase) continue;
+      if (WW.intel.typeOf(c) === 'carrier' || (B.foeSeen.has(u.id) && WW.fleetCmd.seenHp(B.nation, u) < WW.fleetGroups.CRIP)) return 'waver';
+    }
     return null;
   }
   function pursuitWhy(cv, B) {
@@ -173,10 +166,14 @@ window.WW = window.WW || {};
   }
   function orderStrike(cv) {
     const a = cv.ai, hg = cv.hangar;
-    let tgt = O().pickTarget(cv);
-    let cvf = false;
-    if (tgt && tgt.type !== 'carrier') { const k = cvContact(cv.nation, cv.x, cv.z); if (k) { tgt = k; cvf = true; } } // the carriers first
+    const order = WW.fleetCmd.strikeOrder(cv);
+    const tgt = order && order.target.alive && !order.target.submerged ? order.target : null;
     if (!tgt || hg.dive + hg.torpedo <= 0) { a.strikeT = RETRY; return; }
+    // One probe is enough for an isolated picket. Keep the other deck ready.
+    if (!order.self && WW.intel.typeOf(order.contact) === 'destroyer' && WW.strike.committed(cv.nation, tgt)) {
+      a.strikeT = RETRY;
+      return;
+    }
     const SB = WW.fleetCmd && WW.fleetCmd.side(cv.nation);
     let hold = reserveHold(cv, tgt);
     const ph = SB ? pursuitHold(cv, SB) : null;    // the larger of the two reserves stays aboard
@@ -207,9 +204,9 @@ window.WW = window.WW || {};
     // the launch and form-up, out and back at the guide's speed, the attack and the landing (the deck's queue first)
     // must fit in the light left (daylight.js lightLeft); else a smaller strike that fits, or none.
     const LL = WW.dayNight && WW.dayNight.lightLeft ? WW.dayNight.lightLeft() : Infinity;
-    const selfDef = SB && SB.defend.some(q => q.carrier === cv && q.enemy === tgt);   // an enemy ship closing on this carrier: it goes, dark or not
+    const selfDef = order.self;   // an enemy ship closing on this carrier: it goes, dark or not
     if (LL < 1e9 && !selfDef) {
-      const D = cv._deck, d = WW.dist(cv.x, cv.z, tgt.x, tgt.z), fix = ETA.form + 2 * d / ETA.v + ETA.attack + homeN(cv) * ETA.trap;
+      const d = WW.dist(cv.x, cv.z, order.contact.x, order.contact.z), fix = ETA.form + 2 * d / ETA.v + ETA.attack + homeN(cv) * ETA.trap;
       const per = ETA.launch + ETA.trap, room = Math.floor((LL - fix) / per);
       if (room < nd + nt + esc) {
         if (room - Math.min(esc, 2) < MIN_B) { a.strikeT = RETRY * 3; BS.lateHolds++; return; }
@@ -223,7 +220,7 @@ window.WW = window.WW || {};
       if (i < nd) a.queue.push({ kind: 'dive', target: tgt });
       if (i < nt) a.queue.push({ kind: 'torpedo', target: tgt });
     }
-    BS.strikes++; if (cvf) BS.cvFirst++;
+    BS.strikes++; if (order.deck) BS.cvFirst++;
     if (WW.strike) WW.strike.newWave(cv, tgt, a.queue, { reserve: !!a.rsvGo });
     a.rsvGo = false;
     a.strikeT = 1e9;                // the clock restarts when this strike departs (departed)
@@ -234,13 +231,18 @@ window.WW = window.WW || {};
     if (WW.strike.forming(w.carrier)) return;      // its squadron partner is still forming
     a.strikeT = tempo(w.carrier) * (WW.staff ? WW.staff.tempoK(w.carrier) : 1);
   }
-  // While a strike forms: a carrier sighted that it is not going for turns it round (members too).
+  // A fresh deck report may redirect a forming strike once. Once airborne,
+  // the wave leader handles lost contacts and local opportunities.
   function formTarget(w) {
-    const t = w.target;
-    if (w.carrier.isBase || (t && t.type === 'carrier' && t.alive)) return;
-    const k = cvContact(w.nation, w.carrier.x, w.carrier.z); if (!k || k === w.hunted) return;   // (a reported carrier may be a cruiser: once)
-    w.target = w.hunted = k; BS.cvRetarget++;
-    for (const p of w.members) if (p.alive && p.target) p.target = k;
+    if (w.carrier.isBase || w.hunted) return;
+    const order = WW.fleetCmd.strikeOrder(w.carrier);
+    if (!order || !order.deck || order.target === w.target || !order.target.alive) return;
+    const current = WW.intel.known(w.nation, w.target);
+    if (current && WW.fleetCmd.liveDeck(WW.fleetCmd.side(w.nation), current)) return;
+    w.target = w.hunted = order.target;
+    w.report = order.contact;
+    BS.cvRetarget++;
+    for (const p of w.members) if (p.alive && p.target) p.target = w.target;
   }
 
   // ---------- the air boss ----------
@@ -248,7 +250,13 @@ window.WW = window.WW || {};
   function plan(cv, dt) {
     const a = cv.ai, A = O().picture(cv), attacked = O().underAttack(cv);
     a.capT -= dt;
-    if (a.capT <= 0) { a.capT = 1; capTick(cv, A); if (attacked) recall(cv); if (WW.cap && WW.cap.join) WW.cap.join(cv); }
+    if (a.capT <= 0) {
+      a.capT = 1;
+      // Count fighters rejoining from the pattern before ordering fresh ones onto a busy deck.
+      WW.cap?.join(cv);
+      capTick(cv, A);
+      if (attacked) recall(cv);
+    }
     if (WW.search) WW.search.plan(cv, dt); // search flights while nothing is known (air_search.js)
     reserveTick(cv); pursuitTick(cv);
     a.strikeT -= dt;
@@ -278,7 +286,7 @@ window.WW = window.WW || {};
     }
     const q = a.queue.splice(i, 1)[0];
     let tgt = q.target;
-    if (q.alert && (!tgt || !tgt.alive || tgt.submerged)) return;   // the alert's harasser is gone: the plane stays aboard
+    if (q.alert && !WW.airAlert.current(cv, tgt)) return;   // the report can expire between alert checks
     if (tgt && (!tgt.alive || tgt.submerged)) tgt = O().pickTarget(cv);
     if (q.target && !tgt) return;
     const p = WW.air.launch(cv, q.kind, tgt);
@@ -296,6 +304,6 @@ window.WW = window.WW || {};
 
   function reset() { RS.held = RS.launches = RS.rearmed = 0; RS.targets = {}; PS.held = PS.released = 0; PS.why = {}; for (const k in BS) BS[k] = 0; }
   WW.on('roundStart', reset);
-  WW.airBoss = { plan, departed, formTarget, group, groupSize, strikeBusy, cvContact, TUNE, FULL, stats: BS };
+  WW.airBoss = { plan, departed, formTarget, group, groupSize, strikeBusy, TUNE, FULL, stats: BS };
   if (WW.airOps) Object.assign(WW.airOps, { plan, reserve: RS, pursuit: PS, beaten });
 })();

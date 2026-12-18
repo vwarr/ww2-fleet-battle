@@ -122,54 +122,58 @@ window.WW = window.WW || {};
                                  // on its edge was off the map within seconds of a break, out of any pursuit's reach)
   var CRIP = 0.35; // below this hp share a ship withdraws (ships_ai.js reads WW.fleetGroups.CRIP too)
   // Groups: main (battle line), carrier (CV + escorts), screen (ASW, ahead of main), flotilla (torpedo DDs),
-  // pt (ambush), sub (patrol). Roles: line, carrier, escort, asw, torpedo, ambush, patrol, withdraw.
+  // pt (ambush), sub (patrol), withdraw (surface ships that have left the line).
   function assign(B, ships) {
-    var G = B.groups, k, cvs = [], bbs = [], cas = [], dds = [], pts = [], subs = [];
-    for (k in G) G[k].members.length = 0;
-    for (var i = 0; i < ships.length; i++) {
-      var s = ships[i];
-      if (!s.alive || s.nation !== B.nation) continue;
-      ({ carrier: cvs, battleship: bbs, cruiser: cas, destroyer: dds, pt: pts, submarine: subs })[s.type].push(s);
+    const G = B.groups, byType = { carrier: [], battleship: [], cruiser: [], destroyer: [], pt: [], submarine: [] };
+    for (const group of Object.values(G)) group.members.length = 0;
+    function put(ship, group, role) {
+      const members = G[group].members;
+      const o = B.orders.get(ship.id) || { ship, sx: ship.x, sz: ship.z };
+      o.group = group;
+      o.role = role;
+      o.slot = members.length;
+      o.t = B.t;
+      members.push(ship);
+      B.orders.set(ship.id, o);
     }
-    var put = function (s, g, role) {
-      G[g].members.push(s);
-      var o = B.orders.get(s.id) || { ship: s, sx: s.x, sz: s.z };
-      o.group = g; o.role = (s.hp < CRIP * s.maxHp && s.type !== 'submarine') || (WW.supply && WW.supply.spent(s)) || wrecked(s) ? 'withdraw' : role; // spent: ship_supply.js o.slot = G[g].members.length - 1; o.t = B.t;
-      B.orders.set(s.id, o);
-    };
-    // carrier escorts (fleet_formation.js ringCounts: doctrine ringBB / ringDD): big ships first, so the first ring
-    // slot (on the threat axis) gets the heaviest AA
-    var rc = WW.formation ? WW.formation.ringCounts(B, cvs.length, bbs.length, cas.length, dds.length) : { bb: 0, ca: cvs.length && cas.length > 1 ? 1 : 0, dd: cvs.length ? 1 : 0 };
-    cvs.forEach(function (s) { put(s, 'carrier', 'carrier'); });
-    bbs.forEach(function (s, n) { if (n < rc.bb) put(s, 'carrier', 'escort'); else put(s, 'main', 'line'); });
-    cas.forEach(function (s, n) { if (n < rc.ca) put(s, 'carrier', 'escort'); else put(s, 'main', 'line'); });
-    var fl = 0;
-    dds.forEach(function (s, n) {
-      if (n < rc.dd) put(s, 'carrier', 'escort');
-      else if (G.screen.members.length === 0 || fl >= B.doctrine.flotilla) put(s, 'screen', 'asw');
-      else { put(s, 'flotilla', 'torpedo'); fl++; }
+    // A ship on its way home cannot fill a station. Count the available escorts before
+    // making the split so the next fit ship takes over on this tick.
+    for (const ship of ships) {
+      if (!ship.alive || ship.sinking || ship.nation !== B.nation) continue;
+      const type = ship.type;
+      if (type !== 'submarine' && (ship.hp < CRIP * ship.maxHp || WW.supply && WW.supply.spent(ship) || wrecked(ship))) {
+        put(ship, type === 'carrier' ? 'carrier' : type === 'pt' ? 'pt' : 'withdraw', 'withdraw');
+      } else byType[type].push(ship);
+    }
+    const { carrier: cvs, battleship: bbs, cruiser: cas, destroyer: dds } = byType;
+    // Keep the deck lists separate from the escorts in the same group.
+    G.carrier.active = cvs;
+    const decks = G.carrier.decks = cvs.concat(G.carrier.members); // working decks first, then the ones headed home
+    cvs.forEach(q => put(q, 'carrier', 'carrier'));
+    const rc = WW.formation.ringCounts(B, decks.length, bbs.length, cas.length, dds.length);
+    function line(q, escort) { if (escort) put(q, 'carrier', 'escort'); else put(q, 'main', 'line'); }
+    bbs.forEach((q, i) => line(q, i < rc.bb));
+    cas.forEach((q, i) => line(q, i < rc.ca));
+    dds.forEach((q, i) => {
+      if (i < rc.dd) put(q, 'carrier', 'escort');
+      else if (!G.screen.members.length || G.flotilla.members.length >= B.doctrine.flotilla) put(q, 'screen', 'asw');
+      else put(q, 'flotilla', 'torpedo');
     });
-    pts.forEach(function (s) { put(s, 'pt', 'ambush'); });
-    subs.forEach(function (s) { put(s, 'sub', 'patrol'); });
-    B.orders.forEach(function (o, id) { if (!o.ship.alive) B.orders.delete(id); });
-    // the rings go to the carriers that can still fly; one whose deck is out for good (ship_deck.js) is sent home
-    // (ai_carrier.js) with one escort of her own: the nearest destroyer of the rings holds station on her (Shokaku went
-    // home from Coral Sea with two destroyers)
-    var fly = cvs.filter(function (c) { return !wrecked(c); });
-    if (WW.formation) WW.formation.tagRing(B, fly.length ? fly : cvs);
-    if (fly.length && WW.formation) cvs.forEach(function (c) { if (wrecked(c)) homeEscort(B, c); });
+    byType.pt.forEach(q => put(q, 'pt', 'ambush'));
+    byType.submarine.forEach(q => put(q, 'sub', 'patrol'));
+    B.orders.forEach((o, id) => { if (!o.ship.alive || o.ship.sinking) B.orders.delete(id); });
+    WW.formation.tagRing(B);
+    // Search sectors need this tick's centre before choosing a destination.
+    // Advance the moving guide only after we have that destination.
+    const lead = [G.main.members, G.screen.members, G.flotilla.members, cvs, G.pt.members,
+      G.sub.members, decks, G.withdraw.members].find(list => list.length);
+    if (!lead) return;
+    const mg = centroid(lead, G.main.guide);
+    B.axis.x = mg.x;
+    B.axis.z = mg.z;
+    for (const g of Object.values(G)) if (g !== G.main && !centroid(g.members, g.guide)) Object.assign(g.guide, mg);
   }
   function wrecked(s) { return !!(WW.shipDeck && WW.shipDeck.wrecked(s)); }
-  function homeEscort(B, cv) {
-    var best = null, bd = 1e18;
-    B.groups.carrier.members.forEach(function (q) {
-      var o = B.orders.get(q.id); if (!o || q.type !== 'destroyer' || o.role !== 'escort') return;
-      var k = (o.homeOf === cv ? -1e12 : 0) + WW.dist2(q.x, q.z, cv.x, cv.z); if (k < bd) { bd = k; best = o; }   // her escort keeps her
-    });
-    if (!best) return;
-    best.ringCv = cv; best.ringSlot = 0; best.guard = true; best.homeOf = cv;
-    if (B.doctrine.ringR > 0) best.ship.ringCv = cv;
-  }
 
   function centroid(list, out) {
     var x = 0, z = 0, n = 0;
@@ -178,8 +182,7 @@ window.WW = window.WW || {};
     out.x = x / n; out.z = z / n; return out;
   }
   // Station points. Offsets are (forward f, lateral l) along the axis of advance B.axis.h from the guide.
-  var RING = [[80, 0], [40, -70], [40, 70], [-60, -55], [-60, 55]];        // carrier escorts (radius ~80: SPACE.carrier is 70)
-  var LINE = [0, -45, 45, -90, 90, -135, 135];                              // screen lateral slots (and the battle line with no guide)
+  var LINE = [0, -45, 45, -90, 90, -135, 135];                              // screen lateral slots
   var COL_L = 3;                                                            // battle line: column interval in L (~750 m, 1942 practice 500-1000 yd)
   // Carrier station safety: no closer than 1.9 x gun range + 20 to any known enemy gun ship (contacts up to 60 s
   // old): the station slides straight away from it (then back into the band x0..x1 and 80 off the north / south
@@ -189,30 +192,25 @@ window.WW = window.WW || {};
     var cs = WW.intel.enemyShips(B.nation), now = WW.time.now, H = WW.cfg.MAP_H;
     for (var pass = 0; pass < 2; pass++) for (var i = 0; i < cs.length; i++) {
       var c = cs[i], u = c.unit;
-      if (!u || !u.alive || u.submerged || u.type === 'carrier' || u.type === 'pt' || !u.stats.guns.length || now - c.seenAt > 60) continue; // (a PT boat is no gun ship)
+      const type = WW.intel.typeOf(c);
+      if (!u || !u.alive || u.submerged || type === 'carrier' || type === 'pt' || !u.stats.guns.length || now - c.seenAt > 60) continue;
       var R = u.stats.guns[0].range * (k || 1.9) + 20, d = WW.dist(p.x, p.z, c.x, c.z);
       if (d >= R || d < 1) continue;
       p.x = WW.clamp(c.x + (p.x - c.x) / d * R, x0, x1); p.z = WW.clamp(c.z + (p.z - c.z) / d * R, 80, H - 80);
     }
   }
-  function stations(B) {
-    var G = B.groups, W = WW.cfg.MAP_W, H = WW.cfg.MAP_H, h = B.axis.h, c = Math.cos(h), s = Math.sin(h);
+  function stations(B, target) {
+    const G = B.groups, W = WW.cfg.MAP_W, H = WW.cfg.MAP_H;
+    if (!B.orders.size) return;
+    const fitMain = G.main.members, mg = G.main.guide, active = G.carrier.active;
+    if (target) B.axis.h = Math.atan2(target.z - mg.z, target.x - mg.x);
+    const h = B.axis.h, c = Math.cos(h), s = Math.sin(h);
     var lead = { search: 45, approach: 45, engage: 30, press: 35, pursue: 60, withdraw: -45 }[B.posture] || 0; // engage: the guide keeps closing (fleet_formation.js; the ships break off near gun range)
-    var van = WW.formation ? WW.formation.vanguardBack(B, 0) > 0 : false; // IJN vanguard: the line pushes on ahead
-    if (van && B.posture !== 'engage') lead += 35;
-    // guides: the main body's centroid, else the first group that has ships
-    // (withdrawing cripples are left out of the main guide: they would drag the battle line home with them)
-    var fitMain = G.main.members.filter(function (q) { var o = B.orders.get(q.id); return !o || o.role !== 'withdraw'; });
-    var mg = centroid(fitMain, G.main.guide) || centroid(G.screen.members, G.main.guide) || centroid(G.flotilla.members, G.main.guide) || centroid(G.carrier.members, G.main.guide)
-      || centroid(G.pt.members, G.main.guide) || centroid(G.sub.members, G.main.guide); // a PT / sub-only side still gets stations
-    if (!mg) return;
-    B.axis.x = mg.x; B.axis.z = mg.z;
-    for (var k in G) if (k !== 'main' && !centroid(G[k].members, G[k].guide)) { G[k].guide.x = mg.x; G[k].guide.z = mg.z; }
-    var cv = G.carrier.members.filter(function (q) { return q.type === 'carrier'; });
-    var cvg = cv.length ? cv[0] : null, ownX = B.nation === 'USN' ? 0 : W, half = W / 2;
+    if (WW.formation.vanguardBack(B, 0) > 0 && B.posture !== 'engage') lead += 35;
+    const cvg = G.carrier.decks[0], west = WW.sideSpec(B.nation).home.x < 0;
     // the air-war hold (fleet_cmd.js airWar): the surface force keeps station HOLD_AHEAD in front of its carriers
     // (the IJN vanguard further out) instead of advancing, and the carriers stay at the near edge of their band
-    var hold = B.airWar && cv.length ? holdAnchor(B, cv, c, s) : null, sg = hold || mg;
+    var hold = B.airWar && active.length ? holdAnchor(B, active, c, s) : null, sg = hold || mg;
     if (hold) lead = 0;
     var at = function (gx, gz, f, l) { return { x: WW.clamp(gx + c * f - s * l, 30, W - 30), z: WW.clamp(gz + s * f + c * l, 30, H - 30) }; };
     var set = function (q, p) { var o = B.orders.get(q.id); if (o) { o.sx = p.x; o.sz = p.z; } };
@@ -220,99 +218,66 @@ window.WW = window.WW || {};
     // posture's aim point `lead` ahead of the group (or the hold anchor); the screen ahead of the column's head and the
     // flotilla on its flanks keep station on the same guide, so the whole formation turns together
     B.orders.forEach(function (o) { o.fg = null; });
-    var fitOf = function (g) { return g.members.filter(function (q) { var o = B.orders.get(q.id); return o && o.role !== 'withdraw'; }); };
-    var fgList = fitMain.length ? fitMain : fitOf(G.screen).concat(fitOf(G.flotilla));
-    var ba = WW.formation && fitMain.length && !hold ? WW.formation.battleAim(B, fitMain) : (B.battle = null); // the line deploys across the enemy's bearing
-    var fg = WW.formation && fgList.length ? WW.formation.guide(B, 'main', fgList, ba || at(sg.x, sg.z, lead, 0)) : null;
-    var COL = COL_L * (WW.cfg.L || 26), nm = fitMain.length, half = Math.max(0, nm - 1) * COL / 2;
+    var fgList = fitMain.length ? fitMain : G.screen.members.concat(G.flotilla.members);
+    var ba = fitMain.length && !hold ? WW.formation.battleAim(B, fitMain) : (B.battle = null); // the line deploys across the enemy's bearing
+    var fg = WW.formation.guide(B, 'main', fgList, ba || at(sg.x, sg.z, lead, 0));
+    var COL = COL_L * (WW.cfg.L || 26), halfLine = Math.max(0, fitMain.length - 1) * COL / 2;
     var onGuide = function (q, f, l) {
-      var o = B.orders.get(q.id); if (!o) return;
-      if (!fg || o.role === 'withdraw') { set(q, at(sg.x, sg.z, lead + f, l)); return; }
+      var o = B.orders.get(q.id);
       o.fg = fg; o.ff = f; o.fl = l; set(q, WW.formation.guidePoint(o));
     };
-    if (fg) fitMain.forEach(function (q, i) { onGuide(q, half - i * COL, 0); });
-    else G.main.members.forEach(function (q, i) { set(q, at(sg.x, sg.z, lead, LINE[i % LINE.length])); });
-    // carriers: cvStandoff behind the main body (never ahead of it); escorts in a ring around the first carrier
-    var back = B.doctrine.cvStandoff * (B.posture === 'search' ? 0.8 : 1);
-    if (WW.formation) back = WW.formation.vanguardBack(B, back); // IJN: the surface vanguard well ahead of the carriers
-    var ci = 0;
-    G.carrier.members.forEach(function (q) {
-      if (q.type === 'carrier') {
-        // with no battle line to hide behind: a fixed home in its own fifth of the map (never trails the destroyers)
-        const sp = B.doctrine.cvSpread || 60;   // separate task groups (USN) / one carrier division (IJN)
-        const p = G.main.members.length ? at(mg.x, mg.z, -back, (ci ? sp : 0) * (ci % 2 ? -1 : 1))
-          : { x: ownX === 0 ? W * 0.2 : W * 0.8, z: WW.clamp(q.z, 150, H - 150) + (ci ? sp * (ci % 2 ? 1 : -1) : 0) };
-        ci++;
-        // in its own band of the map (0.15-0.35 of the width from its own edge) and 150 off the north / south edges:
-        // room to run in every direction
-        // a side that has broken off (withdraw) takes its carrier home, close to its own edge (main.js retire)
-        // CV_LO..CV_HI of the width in from its own edge, withdrawing or not: a broken side's carrier then has a long
-        // run home (ai_endgame.js), and a pursuer a real window to catch it (user, Oct 2026); the IJN vanguard (fleet_formation.js) keeps to this band too
-        var wd = B.posture === "withdraw", lo = CV_LO, hi = hold ? CV_LO : CV_HI; // withdrawing too: the run home starts at the break (ai_endgame.js)
-        var NP = WW.nightPlan && WW.nightPlan.cvOpen(B) ? WW.nightPlan : null; // after dark: the carriers open the range (night_plan.js)
-        if (NP) { lo = NP.CV_BAND[0]; hi = NP.CV_BAND[1]; }
-        if (wd) p.z = q.z; // straight home, not across the front
-        p.x = ownX === 0 ? WW.clamp(p.x, W * lo, W * hi) : WW.clamp(p.x, W * (1 - hi), W * (1 - lo)); p.z = WW.clamp(p.z, wd ? 100 : 150, H - (wd ? 100 : 150));
-        cvSafe(B, p, ownX === 0 ? W * CV_SAFE : W * (1 - CV_HI - 0.02), ownX === 0 ? W * (CV_HI + 0.02) : W * (1 - CV_SAFE), NP ? NP.CV_OPEN_K : 0); // safety may slide it home, not onto the edge
-        set(q, p); return;
-      }
-      if (!WW.formation) { var r = RING[(G.carrier.members.indexOf(q) - cv.length) % RING.length], g = cvg || q, rk = WW.admirals && cvg ? WW.admirals.ringK(cvg) : 1; set(q, at(g.x, g.z, r[0] * rk, r[1] * rk)); } // rk: the flagship's escorts close in
-    });
-    if (WW.formation) { WW.formation.ringStations(B, set, at); WW.formation.zigzag(B); }
-    G.screen.members.forEach(function (q, i) { onGuide(q, half + B.doctrine.screenAhead, LINE[i % LINE.length] * 1.2); });
-    G.flotilla.members.forEach(function (q, i) { onGuide(q, 30, (i % 2 ? -1 : 1) * (110 + 25 * (i >> 1))); });
+    fitMain.forEach(function (q, i) { onGuide(q, halfLine - i * COL, 0); });
+    carrierStations(B, active, !hold && fitMain.length ? mg : null, set);
+    WW.formation.ringStations(B, set);
+    WW.formation.zigzag(B);
+    // With no battle line or carrier hold, the screen itself leads the
+    // patrol. Keeping it ahead of its own centre pulls it wide in turns.
+    const ahead = fitMain.length || hold ? B.doctrine.screenAhead : 0;
+    G.screen.members.forEach(function (q, i) { onGuide(q, halfLine + ahead, LINE[i % LINE.length] * 1.2); });
+    const flank = 30 + ahead - B.doctrine.screenAhead;
+    G.flotilla.members.forEach(function (q, i) { onGuide(q, flank, (i % 2 ? -1 : 1) * (110 + 25 * (i >> 1))); });
     // PT boats: own-side flanks, never past the midline; subs: out on the flank of the enemy's approach
     G.pt.members.forEach(function (q, i) {
       var p = at(mg.x, mg.z, 60, (i % 2 ? -1 : 1) * (150 + 30 * (i >> 1)));
-      p.x = ownX === 0 ? Math.min(p.x, half - 40) : Math.max(p.x, half + 40); set(q, p);
+      p.x = west ? Math.min(p.x, W / 2 - 40) : Math.max(p.x, W / 2 + 40); set(q, p);
     });
     // subs: out on the flank of the enemy's approach; doctrine subLine (IJN): a patrol line across it, 90 apart,
     // a little over half way to the enemy's known centre (220 ahead with none known)
     var nsub = G.sub.members.length, ec = B.enemyCentre;
     var sf = B.doctrine.subLine && ec ? WW.clamp(0.55 * WW.dist(mg.x, mg.z, ec.x, ec.z), 160, 320) : 220;
     G.sub.members.forEach(function (q, i) { set(q, B.doctrine.subLine ? at(mg.x, mg.z, sf, (i - (nsub - 1) / 2) * 90) : at(mg.x, mg.z, 220, (i % 2 ? -1 : 1) * 100)); });
-    // closing with no battle line, screen or flotilla (a carrier task force on its own): the carriers' escorts sortie
-    // toward the enemy as a surface group (two or more: a lone escort stays with her carrier), so the fleets still meet
-    // (not after dark: a carrier's screen stays with her through the night, night_plan.js)
-    if (!B.airWar && cv.length && !fitN(B, G.main) && !fitN(B, G.screen) && !fitN(B, G.flotilla) &&
-      B.posture !== 'withdraw' && !(WW.nightPlan && WW.nightPlan.cvOpen(B))) sortie(B, G, cv.length);
     // withdrawing ships: behind their own carrier (or the main body)
     B.orders.forEach(function (o) {
-      if (o.role !== 'withdraw' || o.ship.type === 'carrier') return; // a carrier keeps its own (safe) station
-      var g = cvg && cvg !== o.ship ? cvg : mg, p = at(g.x, g.z, -70, 0);
+      if (o.role !== 'withdraw') return;
+      if (o.ship.type === 'carrier') { o.sx = WW.endgame.homeX(B.nation); o.sz = o.ship.z; return; }
+      var g = cvg || mg, p = at(g.x, g.z, -70, 0);
       o.sx = p.x; o.sz = p.z;
     });
   }
 
-  // members of group g not withdrawing (a crippled screen destroyer heading home is no surface force)
-  function fitN(B, g) { var n = 0; g.members.forEach(function (q) { var o = B.orders.get(q.id); if (!o || o.role !== 'withdraw') n++; }); return n; }
-  // the sortie's goal: the freshest known enemy surface ship (the one the planes are striking; a centre of old
-  // contacts may be empty sea by now) seen in the last SORTIE_AGE s, moved along its last course for up to SORTIE_DR s
-  // (a night sortie steered for where the enemy was two minutes ago and found nothing), else the enemy's known
-  // centre, else the search point
-  var SORTIE_AGE = 90, SORTIE_DR = 45;
-  function sortieGoal(B) {
-    var cs = WW.intel ? WW.intel.enemyShips(B.nation) : [], best = null, bt = WW.time.now - SORTIE_AGE;
-    for (var i = 0; i < cs.length; i++) { var u = cs[i].unit; if (u && u.alive && !u.submerged && !u.isBase && !u.isLand && cs[i].seenAt > bt) { bt = cs[i].seenAt; best = cs[i]; } }
-    if (!best) return B.enemyCentre || B.searchPoint;
-    var dr = Math.min(SORTIE_DR, WW.time.now - best.seenAt), sp = best.speed || 0, h = best.heading || 0;
-    return { x: best.x + Math.cos(h) * sp * dr, z: best.z + Math.sin(h) * sp * dr };
-  }
-  // The sortie: the escorts other than each carrier's guards (fleet_formation.js tagRing) steam for the enemy
-  // (sortieGoal), two or more together.
-  function sortie(B, G, ncv) {
-    var t = sortieGoal(B), go = [];
-    G.carrier.members.forEach(function (q) {
-      var o = B.orders.get(q.id);
-      if (q.type === 'carrier' || !o || o.role === 'withdraw' || o.guard) return;   // the guards are the ones that stay
-      go.push(o);
-    });
-    // In pairs at least (Fable F10): one destroyer alone across the map into the enemy's screen and a carrier's AA
-    // was no sortie a 1942 admiral ordered; a last escort stays with her carrier (ai_charge.js meets what comes at it;
-    // fleet_cmd beaten() breaks off a bare side outgunned BARE_K to one, so the round still ends).
-    if (go.length < 2) return;
-    go.forEach(function (o) {
-      o.role = 'sortie'; o.sx = WW.clamp(t.x, 30, WW.cfg.MAP_W - 30); o.sz = WW.clamp(t.z, 30, WW.cfg.MAP_H - 30);
+  // A shared operating area. While the line is holding on the carriers, it cannot
+  // also guide them. Keep the original latitude through wind runs and rejoin it
+  // after recovering planes. Centre the whole division before clipping at an edge.
+  function carrierStations(B, cvs, line, set) {
+    if (!cvs.length) return;
+    const W = WW.cfg.MAP_W, H = WW.cfg.MAP_H, west = WW.sideSpec(B.nation).home.x < 0;
+    const night = WW.nightPlan && WW.nightPlan.cvOpen(B) ? WW.nightPlan : null;
+    const [lo, hi] = night ? night.CV_BAND : [CV_LO, CV_HI];
+    const back = WW.formation.vanguardBack(B, B.doctrine.cvStandoff * (B.posture === 'search' ? 0.8 : 1));
+    if (B.cvZ === undefined) {
+      B.cvZ = centroid(cvs, {}).z;
+      cvs.slice().sort((a, b) => a.z - b.z).forEach((q, i) => { B.orders.get(q.id).cvSlot = i; });
+    }
+    const x = line ? line.x - Math.cos(B.axis.h) * back : west ? W * lo : W * (1 - lo);
+    const z = line ? line.z - Math.sin(B.axis.h) * back : B.cvZ;
+    const spread = Math.min(B.doctrine.cvSpread, (H - 300) / Math.max(1, cvs.length - 1));
+    const half = spread * (cvs.length - 1) / 2;
+    const centre = WW.clamp(z, 150 + half, H - 150 - half);
+    cvs.slice().sort((a, b) => B.orders.get(a.id).cvSlot - B.orders.get(b.id).cvSlot).forEach((q, i) => {
+      const p = { x: west ? WW.clamp(x, W * lo, W * hi) : WW.clamp(x, W * (1 - hi), W * (1 - lo)),
+        z: B.posture === 'withdraw' ? WW.clamp(q.z, 100, H - 100) : centre - half + i * spread };
+      cvSafe(B, p, west ? W * CV_SAFE : W * (1 - CV_HI - 0.02), west ? W * (CV_HI + 0.02) : W * (1 - CV_SAFE), night && night.CV_OPEN_K);
+      set(q, p);
     });
   }
   // Hold anchor: the carriers' centroid, HOLD_AHEAD (in carrier lengths) along the axis toward the enemy; the IJN

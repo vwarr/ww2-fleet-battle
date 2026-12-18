@@ -42,13 +42,19 @@ Each battle stands alone. During the battle, the panel is not shown. Only three 
 
 - The camera works like a film director. It selects an interesting subject and films it with a slow, smooth shot.
   Subjects are, for example, a ship that sinks, a torpedo attack, a dive-bomb attack, a carrier that launches planes, a dogfight, a battleship that fires and a Catalina landing among survivors.
-- A battle ends when one side has no ships. A caption shows the winner and the ships that each side lost.
-- A battle has a time limit of 14 minutes at 1× speed. At the time limit, the side with more tonnage wins.
+- A fleet can withdraw once it gets clear of the fight. A caption shows the winner and the ships each side lost.
+- The usual limit is 720 simulation seconds, about 39 minutes at 1× speed. A pursuit can extend the battle. At the limit, the side with more tonnage wins.
 - After the caption, the game goes back to the start: a new map with fleets placed and waiting. If you placed your own fleets, the game keeps them.
 
-The game runs at a calm pace: at 1× speed, the ships and planes move at half of their normal speed.
-The fleets start on opposite sides of a large map, so each battle begins with an approach: the carriers launch strikes and the scouts search first. Long-range flying boats come in from off the map: a PBY Catalina or an H6K Mavis searches and shadows the enemy fleet from a distance (fighters hunt them), and a Catalina "Dumbo" lands beside downed airmen and sailors to pick them up. Air sighting reports can be wrong: a cruiser reported as a carrier sends a strike to the wrong ship. The light forces meet after about a minute, and the big guns open after about three minutes.
-A typical battle lasts 9 to 13 minutes at 1× speed.
+In daylight, watch the search planes fan out ahead of the fleet. A Catalina or Mavis can follow the enemy from a distance. You may also see a rescue Catalina land beside survivors.
+
+A carrier group holds back while its first strike flies. Each carrier keeps a guard when enough ships are available. The surface force closes after its own planes attack or the search takes too long.
+
+Reports can be wrong. A scout may mistake a cruiser for a carrier, or the target may move before the strike gets there. Watch for a group of planes to search the last reported position, switch to another sighted ship or head home. An airborne strike can finish its mission even if its carrier sinks.
+
+Pilots can lose their nerve. Watch a group of torpedo bombers come down over the water. One may drop early under pressure while the others hold on, circle back or break off. A stricken pilot may make a last-second drop.
+
+The deck alternates between launches and landings. Watch returning flights circle on both sides of the wake, then peel away one by one as space opens. An aircraft can go around if the carrier turns away. If a deck closes for repairs, a plane with fuel to spare can wait for it or divert to another carrier with a shorter line.
 
 ## Auto battles (screensaver)
 
@@ -166,7 +172,7 @@ The game does not show health bars.
 | `js/war_diary.js` | The war diary (key `L`). |
 | `js/aar_card.js` | The action report after a battle. |
 | `js/main.js` | The renderer, the main loop and the rounds. |
-| `tests/` | Browser tests (Playwright). Run `npm install`, then `npm test`. The simulation tests (`npm run test:ai`, `test:balance`, `test:rounds`, `test:determinism`) run the game's sim-only mode (`index.html?sim`: no rendering, the same results) natively in Node worker threads, with no browser or server; they need a Node with V8 15 or newer (`npm run get-node` fetches one, the tests switch to it by themselves). Add `--browser` for headless Chrome, `--render` for the full game, `--workers K` for the parallelism. `npm run test:gates` runs the gates for any sim change: rendered vs sim-only determinism, the look-ahead trace (`test:lookahead`: the camera's worker copy of a round must equal the displayed round) and the behaviour suite. Refer to `docs/ARCHITECTURE.md`, "Sim-only mode". |
+| `tests/` | Browser tests (Playwright). Run `npm install`, then `npm test`. Use `npm run test:carriers` for focused carrier AI checks. The simulation tests (`npm run test:ai`, `test:balance`, `test:rounds`, `test:determinism`) run the game's sim-only mode (`index.html?sim`: no rendering, the same results) natively in Node worker threads, with no browser or server; they need a Node with V8 15 or newer (`npm run get-node` fetches one, the tests switch to it by themselves). Add `--browser` for headless Chrome, `--render` for the full game, `--workers K` for the parallelism. `npm run test:gates` checks carrier decisions, rendered vs sim-only determinism, the look-ahead trace (`test:lookahead`: the camera's worker copy of a round must equal the displayed round) and the behaviour suite. Refer to `docs/ARCHITECTURE.md`, "Sim-only mode". |
 
 ## Licence
 

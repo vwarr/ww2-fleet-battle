@@ -338,7 +338,13 @@ window.WW = window.WW || {};
   }
   function gotClear(n, dt) {
     const B = WW.fleetCmd && WW.fleetCmd.side(n);
-    if (game.noRetire || (game.metT === null && B && B.fitTons >= SURFACE_K * B.startTons) || !B || !B.brokenAt || B.posture !== 'withdraw' || game.roundTime - B.brokenAt < RETIRE_MIN || !afloat(n, true) || (!clear(n) && !spent(n, B)) || (WW.endgame && WW.endgame.closing(n))) { clearT[n] = 0; return false; }
+    const awaitingBattle = game.metT === null && B && !B.screenRetiring && B.fitTons >= SURFACE_K * B.startTons;
+    if (game.noRetire || !B || !B.brokenAt || B.posture !== 'withdraw' || awaitingBattle ||
+        game.roundTime - B.brokenAt < RETIRE_MIN || !afloat(n, true) ||
+        (!clear(n) && !spent(n, B)) || (WW.endgame && WW.endgame.closing(n))) {
+      clearT[n] = 0;
+      return false;
+    }
     clearT[n] += dt;
     return clearT[n] >= CLEAR_T;
   }

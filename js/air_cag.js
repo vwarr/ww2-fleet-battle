@@ -15,7 +15,7 @@ window.WW = window.WW || {};
   // UNSEEN_T: the target not in sight this long inside ARRIVE and the strike goes for the best ship it can see within
   // its fuel (RT_R..RT_MAX), rather than circling the plotted point to search (Midway: Hornet's strike never found
   // Kido Butai; Enterprise's turned north on the destroyer Arashi's wake)
-  const ARRIVE = 140, DETOUR_FAR = 120, VB_HOLD = 20, VT_HOLD = 15, SEARCH_R = 60, UNSEEN_T = 3, CV_NEAR = 250, RT_R = 120, RT_MAX = 320;
+  const ARRIVE = 140, DETOUR_FAR = 120, VB_HOLD = 20, VT_HOLD = 15, SEARCH_R = 60, UNSEEN_T = 3, SEARCH_T = 15, CV_NEAR = 250, RT_R = 120, RT_MAX = 320;
   const ST = { redirects: 0, upgrades: 0, handovers: 0, detours: 0, saves: 0, syncHolds: 0, peels: 0, oppHarried: 0, oppDamaged: 0, oppFlak: 0, oppFuel: 0, oppJettison: 0 };
   const bomber = p => p.alive && (p.kind === 'dive' || p.kind === 'torpedo');
   const emit = (o) => { if (WW.emit) WW.emit('airOrder', o); };
@@ -30,14 +30,6 @@ window.WW = window.WW || {};
     }
     return best;
   }
-  function aaAt(nation, x, z, tgt) {
-    if (tgt && WW.dist(x, z, tgt.x, tgt.z) < 70) return 0; // the target's own umbrella is the job
-    if (WW.threat && WW.threat.danger) return WW.threat.danger(nation, x, z, { air: true });
-    let s = 0;
-    if (WW.intel) for (const c of WW.intel.enemyShips(nation)) { const o = c.unit, a = o.stats && o.stats.aa; if (a && o !== tgt && WW.dist(c.x, c.z, x, z) < a.range * 1.4) s += a.dps; }
-    return s;
-  }
-
   // How far from where it is the strike can still go for another ship: half of what the shortest-legged armed bomber
   // has left after the way home and 25 s for the attack, RT_R..RT_MAX
   function reach(w) {
@@ -54,7 +46,7 @@ window.WW = window.WW || {};
   // the nearest freshly seen enemy carrier within R (CV_NEAR) of a strike, or null
   function carrierNear(from, R) {
     if (!WW.intel) return null;
-    let best = null, bd = Math.max(CV_NEAR, R || 0);
+    let best = null, bd = Math.min(CV_NEAR, R);
     for (const c of WW.intel.enemyShips(from.nation, { fresh: WW.intel.T.FRESH + 2 })) {
       const o = c.unit; if (!o || !o.alive || o.sinking || (WW.intel.typeOf ? WW.intel.typeOf(c) : o.type) !== 'carrier') continue;   // what the side believes it is
       const d = WW.dist(from.x, from.z, c.x, c.z); if (d < bd) { bd = d; best = o; }
@@ -76,7 +68,7 @@ window.WW = window.WW || {};
     if (!w.away) { w.away = true; emit({ carrier: w.carrier, squadron: w.cag && w.cag.squadron, order: 'strikeAway', plane: w.cag, leader: w.cag, target: w.target, squadrons: sqNames(w) }); }
     if (WW.staff && WW.staff.breakOff(w, 150)) return null;     // caught by overwhelming fighters short of the target (air_staff.js)
     let t = w.target;
-    const seen = t && t.alive && !t.submerged && (!WW.intel || WW.intel.visible(w.nation, t, 4));
+    const seen = t && t.alive && !t.submerged && (t.isBase || WW.intel.visible(w.nation, t, 4));
     // Redirect only once the strike has reached the plotted position and found nothing (planes see ships out to ~100,
     // so the screen comes into view before the carrier behind it), or the target stayed unseen for UNSEEN_T inside
     // ARRIVE; a fresh carrier contact within CV_NEAR is taken before anything closer.
@@ -105,7 +97,14 @@ window.WW = window.WW || {};
         emit({ carrier: w.carrier, squadron: w.cag && w.cag.squadron, order: 'redirect', plane: w.cag, leader: w.cag, target: n });
       }
     }
-    if (w.dT < ARRIVE && !w.attackSaid && t) { w.attackSaid = true; emit({ carrier: w.carrier, squadron: w.cag && w.cag.squadron, order: 'attack', plane: w.cag, leader: w.cag, target: t, squadrons: sqNames(w) }); }
+    // A redirect changes both the range and the sighting. Recheck on the next
+    // tick before splitting up. Give a lost contact one short search at the fix.
+    w.sighted = seen && w.track === t;
+    if (seen || w.track !== t) w.searchAt = null;
+    else if (w.dT < SEARCH_R && w.searchAt == null) w.searchAt = now;
+    w.track = t;
+    if (w.searchAt != null && now - w.searchAt >= SEARCH_T) { w.done = true; return null; }
+    if (w.sighted && w.dT < ARRIVE && !w.attackSaid) { w.attackSaid = true; emit({ carrier: w.carrier, squadron: w.cag && w.cag.squadron, order: 'attack', plane: w.cag, leader: w.cag, target: t, squadrons: sqNames(w) }); }
     return t;
   }
   // Wave heading: steer round the detected AA umbrella of escorts while far from the target, and give an enemy raid in
@@ -140,14 +139,17 @@ window.WW = window.WW || {};
     }
     return L;
   }
-  function detour(w, want, t) {
+  function detour(w, want, fix) {
     if (w.dT < DETOUR_FAR) return want;
     let best = want, bc = 1e9;
     const foes = WW.staff && WW.staff.TUNE.raid ? raidFoes(w) : [];
     for (const o of [0, -0.35, 0.35, -0.7, 0.7]) {
       const h = want + o;
       let c = foes.length ? raidCost(w, h, foes) : 0;
-      for (const r of [30, 60]) c += aaAt(w.nation, w.x + Math.cos(h) * r, w.z + Math.sin(h) * r, t);
+      for (const r of [30, 60]) {
+        const x = w.x + Math.cos(h) * r, z = w.z + Math.sin(h) * r;
+        if (WW.threat && WW.dist(x, z, fix.x, fix.z) >= 70) c += WW.threat.danger(w.nation, x, z, { air: true });
+      }
       if (WW.weather) for (const r of [40, 80]) c += WW.weather.cover(w.x + Math.cos(h) * r, w.z + Math.sin(h) * r) * 8; // round the worst of a squall
       c += Math.abs(o) * 6;
       if (c < bc - 0.5) { bc = c; best = h; }

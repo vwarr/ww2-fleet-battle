@@ -33,14 +33,10 @@ window.WW = window.WW || {};
   const SET_R = 140, DROP_FAR = 100, DROP_NEAR = 82, TORP_RANGE = 140;   // anvil radius, drop range by press, torpedo run
   // Pressure (0..1, air_intercept.js) bands: below PR_LIGHT the full anvil; above PR_ONE one bow only (no split) and a
   // set-up cut to SETUP_MAX..SETUP_MIN s (SETUP_CAP s unopposed: no orbiting); at PR_HEAVY (+ PR_VET x press: veterans hold their set-up under more fire)
-  // straight in. A hasty drop is PR_LONG x pressure further out (up to ~1,250 m), much wider (PR_ERR x pressure as the
-  // harried error, air_intercept.js HARRY.torp: about +-0.2 rad typical) and taken off a worse bearing (OFF_HASTY):
-  // calibrated so straight-in drops hit ~8-12% (the Midway TBDs none; the IJN's rushed drops at Santa Cruz did poorly
-  // against a turning Enterprise) while a good anvil drop keeps ~30-40%. A long drop is also combed (ships_ai.js COMB_R).
+  // straight in. Pressure brings the cue forward and widens the pilot's error. A rattled pilot can
+  // drop before settling, while a wingman who merely followed the leader still takes time to level off.
   const PR_LIGHT = 0.2, PR_ONE = 0.35, PR_HEAVY = 0.5, PR_VET = 0.15, PR_LONG = 30, PR_ERR = 4.5, SETUP_MAX = 40, SETUP_MIN = 10, SETUP_CAP = 60, LOST_T = 30;
-  const OFF = [0.35, 2.8], OFF_HASTY = [0, 3.2], EXT_R = 50, Y_HASTY = 4.5;
-  // OFF: the bearing off the target's bow a drop is taken from (a hasty one from anywhere); EXT_R: the run-in a hasty
-  // attack needs past its drop range; Y_HASTY: a hurried drop from ~60 m (3: ~30 m, air_strikes.js altitude rule)
+  const OFF = [0.35, 2.8], OFF_HASTY = [0, 3.2], EXT_R = 50, SKIM_S = 0.65, Y_HASTY = 4.5;
   let grps = new Map();
   const ST = { dives: 0, runs: 0, pass: 0, flips: 0, rebal: 0, pushT: [], straight: 0, cut: 0, single: 0, lost: 0 };
 
@@ -216,12 +212,34 @@ window.WW = window.WW || {};
   const runErr = () => WW.rand() + WW.rand() - 1;
   const runErrA = (pl, hz) => (hz > 0 && pl.runE ? pl.runE * 1.7 * WW.intercept.HARRY.torp * hz : 0);
   const hastyR = (pl, P) => WW.lerp(DROP_FAR, DROP_NEAR, press(pl)) + PR_LONG * P;
-  // room to get down and lined up before the drop point (too close, just past the ship after a pass: open out first)
-  const room = (pl, dh, P) => dh > hastyR(pl, P) + EXT_R;
+  const passLimit = (cue, hasty) => cue - (hasty ? 45 : 30);
   const facing = (pl, t, k) => Math.abs(WW.angleDiff(pl.heading, Math.atan2(t.z - pl.z, t.x - pl.x))) < k;
+  // The early cue opens a window. A pilot who sights the ship inside it
+  // can still turn in if there's room to settle before the pass ends.
+  function room(pl, t, distance, pressure) {
+    const cue = hastyR(pl, pressure);
+    if (pl.y < 12 && facing(pl, t, 0.8)) return distance > passLimit(cue, true) + pl.speed * SKIM_S;
+    return distance > cue + EXT_R;
+  }
+  function startRun(pl, pressure = 0, straightIn = false) {
+    pl.sk = null; pl.phase = 'run'; pl.skimT = 0;
+    // A wingman can follow the turn without feeling the leader's pressure.
+    pl.hasty = straightIn ? Math.max(pressure, 0.01) : 0;
+    pl.rushed = pressure >= heavyAt(pl);
+    pl.runHp = pl.hp; pl.runAbort = false; pl.runE = runErr();
+    pl.dropR = hastyR(pl, pressure); ST.runs++;
+  }
+  function releaseReady(pl, distance) {
+    if (distance >= pl.dropR) return false;
+    // Even a panicked release should read as a hurried level-off, not a dive into the sea.
+    return pl.skimT >= SKIM_S || (pl.rushed && pl.y < Y_HASTY && Math.abs(pl.vy) < 3);
+  }
+  function releaseTorpedo(pl, heading) {
+    return WW.combat.fireTorpedo(pl, pl.x, pl.z, heading, pl.nation, TORP_RANGE, { y: pl.y - 0.25, v: pl.speed, vy: pl.vy });
+  }
   function goIn(pl, t, P, g, now) {
-    pl.side = bowOf(pl, t); pl.sk = null; pl.phase = 'run'; pl.hasty = Math.max(P, 0.01); pl.ready = false; pl.runHp = pl.hp; pl.runAbort = false; pl.runE = runErr();
-    pl.dropR = hastyR(pl, P); ST.runs++;
+    pl.side = bowOf(pl, t); pl.ready = false;
+    startRun(pl, P, true);
     g.goT = now; g.hastyT = now;   // the squadron turns in with it
   }
   function torp(pl, dt) {
@@ -238,7 +256,7 @@ window.WW = window.WW || {};
     if (pl.sk !== 'anvil') { // approach: let down from the cruise height, then split for the anvil
       pl.state = 'transit';
       const P = dh < SET_R + 120 ? prOf(pl, t) : 0, hot = P >= heavyAt(pl) || now - (g.hastyT || -99) < 10 || now - (pl.lostT || -99) < LOST_T;
-      if (hot && dh < HOT_R && !room(pl, dh, P)) pl.ext = true;   // too close (just past the ship): open out low, then in
+      if (hot && dh < HOT_R && !room(pl, t, dh, P)) pl.ext = true;
       // a teardrop come-round, low: out on a leg ~35 deg off the line from the ship, then hard round and in again (not
       // a run straight away from her, which reads as a break-off)
       if (pl.ext && dh < hastyR(pl, P) + EXT_R + 30) { const b = Math.atan2(pl.z - t.z, pl.x - t.x) + (pl.side || 1) * 0.6; pl.fly(t.x + Math.cos(b) * (dh + 60), t.z + Math.sin(b) * (dh + 60), 8, dt, pl.pt.speed); return; }
@@ -263,7 +281,8 @@ window.WW = window.WW || {};
     if (now - (pl.prsT || 0) >= 1) {
       pl.prsT = now; pl.prs = prOf(pl, t); pl.prsMax = Math.max(pl.prsMax || 0, pl.prs);
       const lim = pl.prsMax < PR_LIGHT ? SETUP_CAP : WW.lerp(SETUP_MAX, SETUP_MIN, WW.clamp((pl.prsMax - PR_LIGHT) / (heavyAt(pl) - PR_LIGHT), 0, 1));
-      if ((pl.prs >= heavyAt(pl) || now - (g.hastyT || -99) < 10 || now - pl.anT > lim) && room(pl, pl.hd(t), pl.prs) && facing(pl, t, 1.2)) { goIn(pl, t, pl.prs, g, now); ST.cut++; return; }
+      const hurry = pl.prs >= heavyAt(pl) || now - (g.hastyT || -99) < 10 || now - pl.anT > lim;
+      if (hurry && room(pl, t, dh, pl.prs) && facing(pl, t, 1.2)) { goIn(pl, t, pl.prs, g, now); ST.cut++; return; }
     }
     // Anvil setup: work round the target at SET_R to a point ~54 deg off its bow on our side, then hold low.
     pl.state = 'attack';
@@ -300,7 +319,7 @@ window.WW = window.WW || {};
     }
     // Turn in once pointing at the target (or after 3 s), so nobody starts the run with a 180-degree turn.
     if (go && ((ds < 30 && Math.abs(WW.angleDiff(pl.heading, Math.atan2(t.z - pl.z, t.x - pl.x))) < 1) || now - g.goT > 6)) {
-      pl.phase = 'run'; pl.sk = null; pl.hasty = 0; pl.runHp = pl.hp; pl.runAbort = false; pl.runE = runErr(); pl.dropR = WW.lerp(DROP_FAR, DROP_NEAR, press(pl)); ST.runs++;
+      startRun(pl);
     }
   }
   // Hit on the run (P8c): aircraft.js damage() lets a bomber jettison and turn for home only before its attack, but a
@@ -331,8 +350,7 @@ window.WW = window.WW || {};
     pl.state = 'attack';
     if (hitOnRun(pl)) return;
     const tv = WW.torpSpec ? WW.torpSpec(pl.nation, 'air').speed : WW.TORPEDO.speed;
-    // the torpedo falls ~1-1.5 s carrying the plane's way before it runs (combat_weapons.js fireTorpedo): the drop and
-    // pass ranges and the lead are reckoned from where it enters the water (dw)
+    // The projected splash point is for steering. The camera and release cue both use the plane's position.
     const ft = WW.combat.torpFall ? WW.combat.torpFall(pl.y - 0.25) : 0, dw = dh - pl.speed * ft;
     const tt = Math.max(0, dw) / tv + ft;
     let px = t.x + Math.cos(t.heading) * t.speed * tt, pz = t.z + Math.sin(t.heading) * t.speed * tt;
@@ -355,20 +373,24 @@ window.WW = window.WW || {};
       if (pl.sprayT <= 0 && WW.fx) { pl.sprayT = 0.1; WW.fx.wake(pl.x - c * 1.2, pl.z - s * 1.2, pl.heading, 0.55); }
     }
     const off = Math.abs(WW.angleDiff(t.heading, Math.atan2(pl.z - t.z, pl.x - t.x)));   // where we are off the ship's bow
-    const OK = hy ? OFF_HASTY : OFF;   // a hasty run takes a rougher line, any bearing and a higher drop
-    const drop = dw < dropR && pl.y < (hy ? Y_HASTY : 3) && Math.abs(d) < (hy ? 0.5 : 0.3) && off > OK[0] && off < OK[1] && wet(pl.x + c, pl.z + s, WW.lerp(pl.x, px, 0.8), WW.lerp(pl.z, pz, 0.8));
+    const OK = hy ? OFF_HASTY : OFF;
+    // Let the descent and roll settle on screen. A turn, climb over land or fresh pass restarts the beat.
+    pl.skimT = pl.y < 2.8 && Math.abs(pl.vy) < 2 && Math.abs(pl.turn) < 0.55 ? pl.skimT + dt : 0;
+    const past = dh < passLimit(dropR, hy);
+    const drop = !past && releaseReady(pl, dh) && Math.abs(d) < (hy ? 0.5 : 0.3) && off > OK[0] && off < OK[1] && wet(pl.x + c, pl.z + s, WW.lerp(pl.x, px, 0.8), WW.lerp(pl.z, pz, 0.8));
     if (drop) {
       // it falls from under the belly along the plane's heading (combat_weapons.js fireTorpedo drop): the error is in
       // where he pointed the aircraft (runErr), harried (air_intercept.js, its release count) or hasty
       if (WW.intercept && WW.intercept.harried) WW.intercept.harried(pl);
-      WW.combat.fireTorpedo(pl, pl.x, pl.z, pl.heading, pl.nation, TORP_RANGE, { y: pl.y - 0.25, v: pl.speed, vy: pl.vy });
+      releaseTorpedo(pl, pl.heading);
       const w = pl.wave; if (w) { if (w.bowT !== t) { w.bowT = t; w.bow = {}; } const sd = WW.angleDiff(t.heading, Math.atan2(pl.z - t.z, pl.x - t.x)) < 0 ? -1 : 1; w.bow[sd] = (w.bow[sd] || 0) + 1; }
       pl.dropped();
     }
-    // Released, or not lined up by 30 inside the drop range (or the ship combed the run, bow- or stern-on): pop up over
-    // the ship; the latter keeps its torpedo and comes round again.
-    if (!drop && dw < dropR - (hy ? 45 : 30)) ST.pass++;   // not lined up: a pass, the torpedo kept for another run
-    if (drop || dw < dropR - (hy ? 45 : 30)) { pl.outTgt = t; pl.phase = 'out'; pl.phaseT = drop ? 4 : 3; pl.passed = false; pl.lastD = dh; pl.floor = Math.max(topNear(t, 30), 2, groundAhead(pl, 8)) + CLEAR; }
+    // If the pass ran out of room, climb away with the payload still attached.
+    if (!drop && !past) return;
+    if (!drop) ST.pass++;
+    pl.outTgt = t; pl.phase = 'out'; pl.phaseT = drop ? 4 : 3; pl.passed = false; pl.lastD = dh;
+    pl.floor = Math.max(topNear(t, 30), 2, groundAhead(pl, 8)) + CLEAR;
   }
   // After release: pop up and fly over the target ship, then climb away and head home.
   function popUp(pl, t, dt) {
@@ -391,5 +413,5 @@ window.WW = window.WW || {};
   function reset() { grps = new Map(); ST.dives = ST.runs = ST.flips = ST.rebal = ST.offMap = ST.straight = ST.cut = ST.single = ST.lost = ST.runDown = ST.runAbort = ST.pass = 0; ST.pushT = []; }
   WW.on('roundStart', reset);
   WW.on('setupStart', reset);
-  Object.assign(S, { dive, torp, TOP, press, wheelR, attackStats: ST, SET_R });
+  Object.assign(S, { dive, torp, releaseTorpedo, TOP, press, wheelR, attackStats: ST, SET_R });
 })();
