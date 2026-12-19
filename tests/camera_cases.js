@@ -16,6 +16,7 @@
 //   sub_attack       a submarine's torpedo hit in frame
 //   gun_duel         battleship / cruiser shell hits in a gun duel in frame
 //   dd_torp          a destroyer / cruiser torpedo attack shown from the run-in to the hit
+//   raid_then_torp   a carrier raid during the destroyer's run-in, then its torpedo hits elsewhere
 //   dive_usn_cv / dive_ijn_cv / dive_small / dive_lowsun: a dive bomber's dive reads as a dive (target in frame, not
 //                    side-on or flat, the plane not lost against the sea, no line-of-action flip, the impact in frame)
 //   dead_air         nothing happening: a calm shot (no cut storm, no snaps, no jitter)
@@ -77,6 +78,13 @@ const SEL = {
   gun_duel: R => (R.be || []).filter(e => e.k === 'shell' && (e.c === 'battleship' || e.c === 'cruiser')),
   // a destroyer / cruiser / PT torpedo spread that hits: the hit's BE record, with the spread's firing
   dd_torp: R => torpBy(R, c => c === 'destroyer' || c === 'cruiser'),
+  raid_then_torp: R => {
+    for (const hit of torpBy(R, c => c === 'destroyer')) {
+      const raid = R.be.filter(e => e.c === 'carrier' && e.k === 'bomb' && e.w >= hit.fire.w - 25 && e.w <= hit.fire.w);
+      if (raid.length >= 2 && hit.c !== 'carrier') return [hit, ...raid];
+    }
+    return [];
+  },
   // the filmed dives (camera_audit.js A.dives, >= 1 s on screen) by who dives on what, and at low sun
   dive_usn_cv: R => dives(R, d => d.p.n === 'USN' && d.t && d.t.c === 'carrier'),
   dive_ijn_cv: R => dives(R, d => d.p.n === 'IJN' && d.t && d.t.c === 'carrier'),
@@ -89,6 +97,7 @@ const CHECK = {
   // the user's case: the hit in frame AND the carrier framed 1 s before (not a cut in after the fact)
   cv_torp_home: (R, E) => { const e = E[0]; return e ? { pass: okBoth(e), why: fmt(e), w: e.w } : null; },
   cv_pair: (R, E) => E.length < 2 ? null : { pass: okNow(E[0]) || okNow(E[1]), why: fmt(E[0]) + ' | ' + fmt(E[1]), w: E[0].w },
+  raid_then_torp: (R, E) => !E.length ? null : { pass: E.every(okNow), why: E.slice(1).concat(E[0]).map(fmt).join(' | '), w: E[1].w },
   cv_dive_else: (R, E) => { const e = E[0]; return e ? { pass: okNow(e), why: fmt(e), w: e.w } : null; },
   magazine: (R, E) => { const e = E[0]; return e ? { pass: okNow(e), why: fmt(e), w: e.w } : null; },
   sinking: (R, E) => { const e = E[0]; if (!e) return null; const ev = (R.ev || []).find(x => x.k === 'sunk' && Math.abs(x.w - e.w) < 1); const lag = ev ? (ev.on ? 0 : ev.on2 ? ev.lag : 99) : 99; return { pass: okNow(e) || lag <= 3, why: fmt(e) + ' camera on her after ' + lag + ' s', w: e.w }; },

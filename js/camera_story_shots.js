@@ -102,9 +102,20 @@ window.WW = window.WW || {};
         case 'side': {
           const C = centre(shot, rdt), h = smoothH(shot, L.heading, rdt, 0.6);
           _f.set(Math.cos(h), 0, Math.sin(h)); _r.set(-_f.z, 0, _f.x);
-          const R = shot.R || (shot.R = 36 + 8 * Math.random());
-          gP.set(C.x + _r.x * shot.side * R + _f.x * 8, C.y + 3, C.z + _r.z * shot.side * R + _f.z * 8);
-          gL.set(C.x + _f.x * 4, C.y, C.z + _f.z * 4);
+          // A single plane reads much closer than a whole formation. Move
+          // from the front quarter to abeam, leaving room in front of the nose.
+          if (!shot.R) {
+            let spread = 0;
+            for (const m of shot.group || []) if (airborne(m)) {
+              const d = Math.hypot(m.x - C.x, m.y - C.y, m.z - C.z);
+              if (d < 60) spread = Math.max(spread, Math.min(20, d + 2));
+            }
+            shot.R = Math.max(24 * FK, spread / Math.min(0.45, WW.camera.aspect * 0.25));
+          }
+          const t = WW.clamp(shot.t / shot.dur, 0, 1);
+          const R = shot.R, along = R * (0.48 - 0.62 * t * t * (3 - 2 * t));
+          gP.set(C.x + _r.x * shot.side * R + _f.x * along, C.y + R * 0.09, C.z + _r.z * shot.side * R + _f.z * along);
+          gL.copy(C).addScaledVector(_f, R * 0.11);
           shot.aim.copy(C);
           break;
         }

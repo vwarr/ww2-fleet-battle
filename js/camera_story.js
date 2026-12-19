@@ -264,8 +264,18 @@ window.WW = window.WW || {};
   // camera.js pickShot(): the next story shot, or null (the director picks as usual)
   function pick() {
     if (!S) return null;
-    if (!S.begun) { if (!ok(S.lead)) { S = null; return null; } S.begun = true; S.t0 = wall(); S.titleUntil = wall() + CAPS; }
+    if (!S.begun) { if (!ok(S.lead)) { end(true); return null; } S.begun = true; S.t0 = wall(); S.titleUntil = wall() + CAPS; }
     const now = wall();
+    // A timed insert takes precedence over the routine cutaway and the
+    // automatic target check. Otherwise a second, stale insert can play later.
+    if (S.insert) {
+      const c = S.insert; S.insert = null;
+      if (!c.subj.removed && (c.subj.alive || c.subj.sinking)) {
+        S.last = 'insert'; S.shots++;
+        log.push({ sk: 'insert', kind: c.kind, phase: S.phase, at: now, dur: +(c.dur || 0).toFixed(1), hard: true });
+        return Object.assign(c, { story: true, insert: true, hard: true });
+      }
+    }
     if (WW.camLook && WW.camLook.storyBrace) { // camera5: the wave's hit on the target, known ahead: braced for it (before the story's closing shot too)
       const b = WW.camLook.storyBrace(S);
       if (b && S.last !== 'insert') { S.last = 'insert'; S.shots++; log.push({ sk: 'insert', kind: 'brace', phase: S.phase, at: now, dur: +b.dur.toFixed(1), hard: false }); return Object.assign(b, { story: true, insert: true }); }
@@ -288,11 +298,6 @@ window.WW = window.WW || {};
       S.lead = n; S.group = groupOf(n).concat(S.group.filter(m => ok(m) && groupOf(n).indexOf(m) < 0)); ST.handoffs++;
       log.push({ handoff: n.kind + ' ' + (rank(n) || ''), at: now });
       S.title = [(rank(n) || 'The wingman') + ' takes the lead', n.squadron ? n.squadron.short : '']; S.titleUntil = now + CAPS;
-    }
-    if (S.insert) { // camera_director.js: the climax inside the arc (the story's target braced for its wave's hit), then the story goes on
-      const c = S.insert; S.insert = null; S.last = 'insert'; S.shots++;
-      log.push({ sk: 'insert', kind: c.kind, phase: S.phase, at: now, dur: +(c.dur || 0).toFixed(1), hard: false });
-      return Object.assign(c, { story: true, insert: true });
     }
     if (S.cutaway && now - S.cutaway.at < 8 && S.cutaway.s && !S.cutaway.s.removed && phaseOf(S.lead) !== 'attack') { // a ship going down elsewhere
       const s = S.cutaway.s; S.cutaway = null; S.lastCutaway = now; ST.cutaways++;
@@ -322,24 +327,46 @@ window.WW = window.WW || {};
     // (camera6: with the look-ahead a strike turned for home is over, attack or not (an aborted run, a wave cut to pieces):
     // the user watched a torpedo bomber fly home while a carrier was torpedoed elsewhere)
     if (look && !S.user && S.mission === 'strike' && S.phase === 'home' && now - S.homeAt > 3) { S.ending = 2; return pick(); }
-    // a long, empty transit: every other shot cuts to the ships it is about (the target, else the carrier it guards)
-    // at toy's-eye level, so the story's minutes over open sea also show the ships big
-    if ((S.phase === 'transit' || S.phase === 'form' || S.phase === 'home') && S.shots >= 2 && S.last !== 'ships' && !(S.user && S.shots < 3)) {
+    // End an uneventful automatic patrol at a shot boundary. Keep a planned
+    // strike, a rescue and an explicit follow intact. The finder can reacquire
+    // this flight when its next engagement actually opens.
+    const quiet = S.phase === 'transit' || S.phase === 'form' || S.phase === 'home';
+    if (quiet && !S.user && !S.laTarget && S.mission !== 'dumbo' && S.shots >= 2) {
+      const next = WW.camFinder && WW.camFinder.about(L);
+      if (!next || next.etaReal > 35) { end(true, 'complete'); return null; }
+    }
+    // Reverse view from the threatened deck before the run. Only when
+    // the same aircraft can actually be seen and there is time to come back.
+    if (!S.user && S.laTarget && !S.shipSeen && S.shots && L.ordnance &&
+        (S.phase === 'transit' || S.phase === 'bandits') && WW.camLook.active()) {
+      const hit = WW.camLook.forecastFor(S.laTarget);
+      if (hit && hit.etaReal > 15 && hit.etaReal < 26 && WW.camScenes.attackers(S.laTarget, 180).includes(L)) {
+        S.shipSeen = true; S.last = 'ships'; S.shots++;
+        return { kind: 'aa', subj: S.laTarget, att: L, dur: 4.5, story: true, ships: true, hard: true };
+      }
+    }
+    // A single cutaway identifies the objective or the carrier being guarded.
+    if (quiet && !S.laTarget && S.shots >= 2 && !S.shipSeen && !(S.user && S.shots < 3)) {
       const it = WW.camFinder && WW.camFinder.about(L), sh = shipFor(L);
       if (sh && (!it || it.etaReal > 40)) {
-        S.last = 'ships'; S.shots++;
+        S.last = 'ships'; S.shipSeen = true; S.shots++;
         log.push({ sk: 'ships', kind: 'low', phase: S.phase, at: now, dur: 8, hard: false });
         return Math.random() < 0.6 ? { kind: 'low', subj: sh, dur: dur(7, 10), story: true, ships: true }
           : { kind: 'orbit', subj: sh, r: sh.stats.length * 2 + 8, dur: dur(7, 10), w: 0.04, hgt: 0.14, story: true, ships: true };
       }
     }
+    // Establish formation, move in alongside, then see the objective beyond
+    // the leader. Keep motion across the screen consistent through the cuts.
+    const approach = !S.user && S.mission === 'strike' && (S.phase === 'form' || S.phase === 'transit');
     const sk = S.user && !S.shots && WW.storyShots.valid('chase', L, S.group) ? 'chase' // the user asked: open close on the subject
-      : !S.shots && S.mission === 'strike' && (S.phase === 'form' || S.phase === 'transit') && WW.storyShots.valid('side', L, S.group) ? 'side' // open on the formation, side on: its size and stack
+      : approach && !S.shots && WW.storyShots.valid('side', L, S.group) ? 'side'
+      : approach && S.shots === 1 && WW.storyShots.valid('wing', L, S.group) ? 'wing'
+      : approach && S.shots >= 1 && S.last !== 'ots' && WW.storyShots.valid('ots', L, S.group) ? 'ots'
       : choose(S.phase, L);
     const d = S.phase === 'attack' && sk !== 'high' ? dur(10, 14) : look && (S.phase === 'transit' || S.phase === 'form') ? dur(6, 9)   // (camera5: the run-in is set up, not sat through)
       : WW.camDirector ? dur(CUT[0] + 2, CUT[1] + 2) : dur(CUT[0], CUT[1]);
     // hard cuts inside a scene; a soft cross-fade into the story, out of a cutaway and on a new phase
-    const hard = (S.user && !S.shots) || (S.shots > 0 && S.last !== 'cutaway' && S.prevPhase === S.phase && Math.random() < 0.5); // a key press answers at once
+    const hard = (S.user && !S.shots) || (S.shots > 0 && S.last !== 'cutaway' && (S.prevPhase === S.phase || S.phase === 'attack' || S.phase === 'bandits')); // a key press answers at once
     S.prevPhase = S.phase;
     return mk(sk, L, d, hard);
   }

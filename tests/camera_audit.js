@@ -31,6 +31,7 @@ const rep = (t, n) => Array(n).fill(t);
 const ODD = [['cv_vs_pt', rep('carrier', 3), rep('pt', 10)], ['cv3_vs_bb2ca2', rep('carrier', 3), ['battleship', 'battleship', 'cruiser', 'cruiser']],
   ['dd_swarm_vs_bb', rep('destroyer', 8), ['battleship']], ['bb4_vs_bb4', rep('battleship', 4), rep('battleship', 4)]];
 const SCEN = {
+  carrier_groups: { A: ['carrier', 'carrier', 'carrier', 'destroyer'], B: ['carrier', 'carrier', 'carrier', 'destroyer'] },
   standard: { random: true },
   carrier_duel: { A: ['carrier', 'destroyer', 'destroyer'], B: ['carrier', 'destroyer', 'destroyer'] },
   midway: { A: ['carrier', 'cruiser', 'destroyer', 'destroyer'], B: ['carrier', 'carrier', 'battleship', 'cruiser', 'destroyer', 'destroyer'], aFixed: 'USN', base: 'USN' },

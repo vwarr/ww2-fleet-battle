@@ -40,7 +40,7 @@ When the game opens, it makes a new map and places two random fleets. The fleets
 
 Each battle stands alone. During the battle, the panel is not shown. Only three small buttons (menu, fullscreen and sound) show at the top left. In fullscreen, these buttons are hidden too; push `H` for the panel.
 
-- The camera works like a film director. It selects an interesting subject and films it with a slow, smooth shot.
+- The director opens on a steady view of the fleet. Watch the ships cross the frame, then see a closer view from the waterline. During a raid the camera can follow a formation in, cut to the crew’s view from the threatened deck and stay for the impact.
   Subjects are, for example, a ship that sinks, a torpedo attack, a dive-bomb attack, a carrier that launches planes, a dogfight, a battleship that fires and a Catalina landing among survivors.
 - A fleet can withdraw once it gets clear of the fight. A caption shows the winner and the ships each side lost.
 - The usual limit is 720 simulation seconds, about 39 minutes at 1× speed. A pursuit can extend the battle. At the limit, the side with more tonnage wins.

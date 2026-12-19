@@ -224,6 +224,9 @@ window.WW = window.WW || {};
       return 'Following ' + (cur.subj.stats && tail ? tail : nameOf(cur.subj) + '  \u00b7  ' + tail);
     }
     const sto = WW.camStory.story();
+    // A reverse angle or an interruption can show a different battle.
+    // Identify the ship in the frame without spoiling the predicted result.
+    if (sto && sto.begun && shot && shot.subj && shot.subj.stats) return nameOf(shot.subj);
     if (sto) { // the lead's own attack ahead (a wave-mate's only while the lead still carries its weapon)
       const L = sto.lead, it = WW.camFinder && (L.kind === 'fighter' || L.ordnance ? WW.camFinder.about(L) : WW.camFinder.list().find(i => i.subj === L) || null);
       const tail = it && it.etaReal >= 3 ? '  ·  ' + say(it) : '';

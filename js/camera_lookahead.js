@@ -26,7 +26,7 @@ window.WW = window.WW || {};
   const isShip = s => s && s.stats && !s.isLand && !s.isBase && !s.removed;
   const CLASS = { carrier: 3, battleship: 1.8, cruiser: 1.3, destroyer: 0.9, submarine: 0.5, pt: 0.5 };
   const cls = s => (s && s.type ? CLASS[s.type] || 1 : 1);
-  const BASE = { torp: 8.4, bomb: 8.3, dive: 7.9, shellbig: 7.0, shellmed: 6.2, sink: 8.8, mag: 9.2 };
+  const BASE = { torp: 8.4, bomb: 8.3, dive: 7.9, shellbig: 7.0, shellmed: 6.2, sink: 8.8, mag: 9.2, deck: 9 };
   const LEAD_AIR = [10, 34, 48], LEAD_SHIP = [5, 16, 24];   // real s before the climax an arc opens: [latest, wanted, earliest]
   const TAIL = 12, TICK = 0.25, EV_MAX = 40;                // real s an arc runs past its climax (for planning); sim s of impacts events() lists
   const ST = { plans: 0, air: 0, ship: 0, cv: 0, doomed: 0, superseded: 0, hints: 0, rejected: 0, byKind: {} };
@@ -51,7 +51,7 @@ window.WW = window.WW || {};
       let kind = null, tgt = null;
       if (e.k === 'imp' && e.hit) { kind = e.w === 'torpedo' ? 'torp' : 'bomb'; tgt = e.hit; }
       else if (e.k === 'sh') { kind = e.cal === 'big' ? 'shellbig' : 'shellmed'; tgt = e.hit; }
-      else if (e.k === 'sunk' || e.k === 'mag') { kind = e.k === 'sunk' ? 'sink' : 'mag'; tgt = e.s; }   // (known ahead: the camera is on her when she goes)
+      else if (e.k === 'sunk' || e.k === 'mag' || e.k === 'deck') { kind = e.k === 'sunk' ? 'sink' : e.k; tgt = e.s; }   // (known ahead: the camera is on her when she goes)
       if (!kind) continue;
       const dt = WW.lookahead.dt(e); if (dt < 0 || dt > EV_MAX) continue;
       const s = WW.lookahead.obj(tgt); if (!isShip(s) || (!s.alive && !s.sinking)) continue;
@@ -87,7 +87,7 @@ window.WW = window.WW || {};
     if (ok(P) && P.ordnance && (P.phase === 'run' || P.phase === 'roll' || P.phase === 'dive')) return null;
     const dead = !ok(P);   // (the protagonist fell: the attack it died in still lands: its climax, from anyone)
     if (!dead && P.ordnance && P.kind !== 'fighter') return null;   // still on its way in: its own run is the story (others' hits: camera_director.js climax())
-    const e = evs().find(v => v.s === T); if (!e || e.etaReal < 0.8 || e.etaReal > (dead ? 14 : 10)) return null;
+    const e = evs().find(v => v.s === T); if (!e || e.etaReal < 0.8 || e.etaReal > 10) return null;
     if (e.src && e.src.obj === P && ok(P) && P.ordnance) return null;   // (its own bomb / torpedo already away: the target, braced)
     // past its own attack, the story waits only for its own wave's hits (another strike's are another story)
     const past = !ok(P) || !P.ordnance, so = e.src && e.src.obj;
@@ -309,7 +309,7 @@ window.WW = window.WW || {};
   // magazine or a sinking due in GUARD_WIN real s gets the brace on her, unless the camera already shows her (the impact
   // point in frame and near), or the running shot is the last seconds of an attack (a carrier struck still breaks into an
   // attack on a smaller ship). Inside a story the brace is an insert (the story resumes after); else a cut.
-  const GUARD_WIN = [1.0, 8], GUARD_K = { torp: 1, bomb: 1, dive: 1, mag: 1, sink: 1, shellbig: 1 };
+  const GUARD_WIN = [1.0, 8], GUARD_K = { torp: 1, bomb: 1, dive: 1, mag: 1, deck: 1, sink: 1, shellbig: 1 };
   let guarded = new WeakMap();
   const guardStats = () => (ST.guard = ST.guard || { n: 0, insert: 0, cut: 0, inView: 0, release: 0 });
   function inView(x, y, z, maxD) {
@@ -324,15 +324,20 @@ window.WW = window.WW || {};
   }
   function guard(shot, st) {
     const now = wall();
-    for (const e of evs()) {
+    const events = evs();
+    // Don't cut away from an already visible carrier to cover a simultaneous
+    // hit elsewhere. The in-view test below skips the redundant carrier cut.
+    const carrierDue = events.some(e => e.s.type === 'carrier' && GUARD_K[e.kind] &&
+      e.etaReal <= GUARD_WIN[1] && (!pref || WW.lookahead.idOf(e.s) === pref.tg));
+    for (const e of events) {
       const s = e.s, cv = s.type === 'carrier';
-      if (!cv && s.type !== 'battleship') continue;
+      if (!cv && (carrierDue || (s.type !== 'battleship' && e.kind !== 'mag'))) continue;
       if (pref && WW.lookahead.idOf(s) !== pref.tg) continue;                  // (the after-battle reel's clip: its own ship only)
       if (!GUARD_K[e.kind] || e.etaReal < GUARD_WIN[0] || e.etaReal > GUARD_WIN[1]) continue;
       if ((guarded.get(s) || -1e9) > now - 3) continue;                       // (no flapping: a guard brace runs to its hits and beat)
       if (shot && shot.kind === 'brace' && shot.subj === s) continue;
       if (!cv && shot && shot.story && shot.sk === 'fall') continue;            // (the protagonist falling: followed to the water; only a carrier struck breaks it)
-      if (inView(s.x + e.ox, 2, s.z + e.oz, 380)) { guardStats().inView++; continue; }   // already in the shot
+      if (inView(s.x + e.ox, 2, s.z + e.oz, 380) && (!cv || (shot && lockTarget(shot) === s))) { guardStats().inView++; continue; }   // already in the shot
       const L = shot && WW.camLock && WW.camLock.state(shot);
       if (shot && (shot.stage || (L && L.release))) {                        // the last seconds of an attack
         const tg = lockTarget(shot);
@@ -341,7 +346,7 @@ window.WW = window.WW || {};
       const b = { kind: 'brace', subj: s, ev: e, hold: e.raw, pr: e.raw, dur: WW.clamp(e.lastReal + 2.6, 4, 12), why: e.kind, label: D().labelOf ? D().labelOf(e) : '', guard: true };
       guarded.set(s, now);
       const G = guardStats(); G.n++;
-      if (st && st.begun && S().insert && !(shot && shot.stage) && S().insert(b)) { G.insert++; return true; }
+      if (st && st.begun && S().insert && shot && shot.story && !shot.stage && !WW.cam.locked() && S().insert(b)) { G.insert++; return true; }
       if (WW.cam.take(b, { steal: true })) { G.cut++; return true; }
     }
     return false;
@@ -361,6 +366,13 @@ window.WW = window.WW || {};
       cur = null; ST.prefCut = (ST.prefCut || 0) + 1;
     }
     if (pref && shot && !shot.stage && shot.kind === 'brace' && !WW.camLook.prefOk(shot.subj) && shot.t > 0.2) shot.dur = Math.min(shot.dur, shot.t);   // (a brace on another ship: over)
+    // One edit decision through the payoff. A second ship's guard and the arc
+    // planner used to take turns replacing a perfectly framed brace every tick.
+    if (shot && shot.kind === 'brace' && WW.cam.locked()) {
+      if (shot.subj.type === 'carrier' || !evs().some(e => e.s.type === 'carrier' && e.etaReal <= GUARD_WIN[1])) return;
+      guard(shot, st);
+      return;
+    }
     if (guard(shot, st)) return;
     // a planned story that never got the camera (night_fx.js refused it, the lead lost before its first shot): that strike
     // rests 30 s (no re-planning it every tick)
@@ -405,11 +417,15 @@ window.WW = window.WW || {};
       }
     }
     // a planned ship arc is over a beat after its climax (no minutes of orbiting the aftermath)
-    if (busy && mineRunning() && cur.it.kind !== 'strike' && wall() > cur.endAt && shot && !shot.stage && !(L && L.release) && !(shot.kind === 'brace' && shot.doneAt === undefined) && D().endShipArc) { D().endShipArc('complete'); return; }
-    if (busy) return;
+    if (busy && mineRunning() && cur.it.kind !== 'strike' && wall() > cur.endAt && shot && !shot.stage && !(L && L.release) && !(shot.kind === 'brace' && shot.doneAt === undefined) && D().endShipArc) {
+      D().endShipArc('complete');
+      // Cut straight to a launch that's about to happen. Waiting until
+      // the next planner tick flashes a wide shot between the two scenes.
+      if (!P.some(it => it.fire !== undefined && it.hits && sim2real(it.fire) <= 8 && it.value >= MINV)) return;
+    } else if (busy) return;
     if (st && !st.begun) return;                                             // a planned story waiting for the running shot to end
     if (shot && (shot.stage || (L && L.release) || shot.pr >= 99 || shot.finale)) return;
-    if (shot && shot.t < 2.5 && !(cv)) return;
+    if (shot && shot.t < 2.5 && !cv) return;
     // the best arc whose window is open now, and that ends before a bigger arc must start
     const open = P.filter(it => it.openR <= 0 && it.lateR > 0 && it.value >= MINV);
     for (const it of open) {

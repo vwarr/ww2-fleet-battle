@@ -78,7 +78,7 @@ window.WW = window.WW || {};
         const al = WW.clamp((cur.P.x - s.x) * fx + (cur.P.z - s.z) * fz, -L * 0.6, L * 0.6), off = L * 0.5 + 18;
         C.set(s.x + nx * sg * off + fx * al, 12, s.z + nz * sg * off + fz * al);
       }
-      Object.assign(shot, { stage: 'bomb', proj: p, y0, I, C, st: 0, dur: shot.t + 12, kP: 6, kL: 6, aim: V().set(p.x, p.y, p.z),
+      Object.assign(shot, { stage: 'bomb', proj: p, tship: s, bomber: ev.plane, missEvent: undefined, salvoAim: null, y0, I, C, st: 0, dur: shot.t + 12, kP: 6, kL: 6, aim: V().set(p.x, p.y, p.z),
         P0: cur.P.clone(), L0: cur.L.clone() });
       handFrom(shot);
     } else if (ev.kind === 'torpedo') {
@@ -89,7 +89,7 @@ window.WW = window.WW || {};
       const h = p.h, f = V().set(Math.cos(h), 0, Math.sin(h));
       const off = V().copy(cur.P).sub(V().set(p.x, 0, p.z));   // start from where the camera is: no jump
       const tg = ship ? (ship.ai && ship.ai.charge && ship.ai.charge.foe) || ship.target || shot.target : ev.plane.target;
-      Object.assign(shot, { stage: 'torp', proj: p, fwd: f, off, tship: shipOf(tg), st: 0, dur: shot.t + TORP_MAX, // the impact ends it
+      Object.assign(shot, { stage: 'torp', proj: p, salvoAim: null, fwd: f, off, tship: shipOf(tg), st: 0, dur: shot.t + TORP_MAX, // the impact ends it
         kP: 4, kL: 5, side: shot.side || 1, aim: V().set(p.x, 0.3, p.z), L0: cur.L.clone() });
       handFrom(shot);
     }
@@ -100,6 +100,11 @@ window.WW = window.WW || {};
     const hit = !!ev.ship;
     shot.stage = 'hold'; shot.proj = null; shot.st = 0; shot.hold = hit ? HOLD_HIT : HOLD_MISS;
     shot.from = shot.aim.clone(); shot.fromObj = null;
+    if (!hit && shot.salvoAim) {
+      // Stay with the explosion instead of swinging back to a splash.
+      shot.aim.set(shot.tship.x + shot.salvoAim.x, 2, shot.tship.z + shot.salvoAim.z);
+      return;
+    }
     shot.aim.set(ev.x, hit ? 1.8 : 0.8, ev.z);
     if (hit) shot.slow = slowmo();
   }
@@ -146,6 +151,28 @@ window.WW = window.WW || {};
     // ease out of the previous shot (no velocity step at the hand-off)
     const b = ease(WW.clamp(shot.st / 1.1, 0, 1));
     gP.lerpVectors(shot.P0, gP, b); gL.lerpVectors(shot.L0, gL, ease(WW.clamp(shot.st / 0.7, 0, 1)));
+
+    // A stick of bombs can straddle a moving deck. If our bomb will miss
+    // while another hits the same target first, carry the eye to that hit
+    // without cutting away from the descent or breaking the attack lock.
+    const s = shot.tship;
+    if (!s || s.removed || shot.deck || !WW.camLook || !WW.camLook.active()) return;
+    if (shot.missEvent === undefined) {
+      const id = WW.lookahead.idOf(shot.bomber);
+      const impact = id && WW.lookahead.future(0).find(e => e.k === 'imp' && e.src === id && e.w === 'bomb');
+      shot.missEvent = impact && !impact.hit ? impact : null;
+    }
+    if (!shot.missEvent) return;
+    const hit = WW.camLook.forecastFor(s);
+    if (!shot.salvoAim && hit && hit.etaReal <= 5 && hit.eta <= WW.lookahead.dt(shot.missEvent)) {
+      shot.salvoAim = V().set(hit.ox, 2, hit.oz);
+      shot.salvoStart = shot.st;
+    }
+    if (shot.salvoAim) {
+      const mix = ease(WW.clamp((shot.st - shot.salvoStart) / 1.4, 0, 1));
+      _a.set(s.x + shot.salvoAim.x, 2, s.z + shot.salvoAim.z);
+      gP.lerp(shot.C, mix); gL.lerp(_a, mix); shot.aim.lerp(_a, mix);
+    }
   }
   function torp(shot, gP, gL, rdt) {
     const p = shot.proj;

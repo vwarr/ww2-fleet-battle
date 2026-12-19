@@ -75,22 +75,11 @@ window.WW = window.WW || {};
     for (const a of us) for (const b of js) { const d = WW.dist2(a.x, a.z, b.x, b.z); if (d < bd) { bd = d; best = { x: (a.x + b.x) / 2, z: (a.z + b.z) / 2, d: Math.sqrt(d) }; } }
     return best || Object.assign(fleetCentre(), { d: 200 });
   }
-  // what a wide / diorama shot looks at: the front line once the fleets are close, else one fleet on its approach
-  // (on the big map the midpoint between two distant fleets is empty sea)
-  const APART = 280;
   const PFK = WW.cfg.PLANE_FRAME || 1;   // plane framing distances close in with the plane size (camera_story_shots FK)
   // the default follow rate on a plane: the eased camera trails a moving subject by speed / rate, so a smaller plane
   // needs a crisper follow to fill the frame as at the 0.82 scale (0.9 there; 1.8 at true size)
   const PLANE_KP = 0.9 * Math.max(1, Math.pow(0.82 / 1.7, 0.6) / PFK);
-  function sceneCentre() {
-    const f = frontCentre();
-    if (!(f.d > APART)) return f;
-    return Object.assign(fleetCentre(Math.random() < 0.5 ? 'USN' : 'IJN'), { d: 160 });
-  }
-
-  // Calm, fish-tank pacing: long slow shots (12-20 s), soft cross-fades. The ships are the stars: a quiet moment
-  // films a big ship near the action at toy's-eye level (shipShot), and a wide establishing shot comes only now
-  // and then (every 5th shot at most, 8-12 s) and stays tight on one fleet, never on empty ocean.
+  // Quiet stretches alternate long waterline shots with occasional fixed fleet views.
   const dur = (a, b) => a + (b - a) * Math.random(); // camera: Math.random, never WW.rand (seeded rounds)
   // the distance at which a hull `len` long, seen broadside, fills `f` of the frame width
   function fillR(len, f) { return len / (f * 2 * Math.tan(camera.fov * Math.PI / 360) * camera.aspect); }
@@ -161,15 +150,19 @@ window.WW = window.WW || {};
     if (!opening) for (const c of candidates()) {
       let s = c.pr + c.jit;
       if (c.kind === lastKind) s -= 2.5;
-      if (c.subj && c.pr < 7 && recent.indexOf(c.subj) >= 0) s -= 5; // no repeats back-to-back (an action is allowed back)
+      if (c.subj && (c.pr < 7 || c.subj.state === 'depart') && recent.includes(c.subj)) s -= 5; // no repeats back-to-back (an action is allowed back)
       const cls = clsOf(c);
       if (planes && cls !== 'plane') s += 1.5; else if (ships && cls === 'plane') s += 1; // variety: three of a kind in a row tips the next pick
       if (!best || s > best.score) { best = c; best.score = s; }
     }
-    // a short establishing shot: the round's opening, and now and then in a quiet spell (never two within 5 shots)
+    if (shot && shot.kind === 'wide' && shot.anchor && shot.anchor.alive && !shot.anchor.submerged &&
+        best && best.pr < 7.5 && !opening && !shot.nd) {
+      // Cut closer on the same ship, keeping her bow pointed the same way.
+      best = { kind: 'low', subj: shot.anchor, matchSide: shot.side, hard: true, dur: dur(11, 15), pr: 5 };
+    }
     if (opening || (shotCount - lastWide >= 5 && (!best || best.score < 6) && Math.random() < 0.35) || !best) {
       const nw = WW.camNormandy && WW.camNormandy.on() ? WW.camNormandy.wide(opening) : null; // Normandy: the beach, not the fleet
-      best = nw || { kind: 'wide', dur: opening ? dur(10, 13) : dur(8, 11) }; lastWide = shotCount;
+      best = nw || { kind: 'wide', dur: opening ? dur(16, 20) : dur(12, 16) }; lastWide = shotCount;
     }
     startShot(best);
   }
@@ -186,10 +179,60 @@ window.WW = window.WW || {};
     if (r && !gone(r)) return startShot({ kind: 'orbit', subj: r, r: shipR(r, 0.3, 6), dur: 10, w: 0.04, hgt: 0.14, pr: 99, finale: { coda: true } });
     startShot({ kind: 'orbit', subj: { x: f.x, z: f.z, y: 0, diorama: true }, r: 34 + f.s.stats.length * 0.6, dur: 10, w: 0.035, hgt: 0.12, pr: 99, finale: { coda: true } });
   }
+  // A locked-off fleet view. Aim ahead of one large hull and try both
+  // quarters. Fit its whole passage, then prefer layers of escorts beyond it.
+  // Only sampled at the cut. The ships supply all the motion in this shot.
+  function fleetView(sh) {
+    const live = WW.world.ships.filter(o => o.alive && !o.removed && !o.submerged);
+    const win = WW.game.state === 'victory' && WW.game.winner;
+    const anchor = live.includes(sh.anchor) ? sh.anchor : null;
+    const near = anchor || (live.includes(lastSubj) ? lastSubj : null);
+    const nation = win || (near && near.nation) || (Math.random() < 0.5 ? 'USN' : 'IJN');
+    const group = live.filter(o => o.nation === nation);
+    const lead = anchor || (group.length ? group : live).sort((a, b) => b.stats.length - a.stats.length)[0];
+    if (!lead) {
+      const f = frontCentre();
+      Object.assign(sh, { cx: f.x, cz: f.z, r: 110, a0: 1, w: 0, centred: true });
+      return;
+    }
+    const len = lead.stats.length, h = lead.heading, fx = Math.cos(h), fz = Math.sin(h);
+    const speed = Math.max(lead.speed, lead.stats.speed * 0.55) * WW.time.base * WW.time.scale;
+    const travel = Math.min(65, speed * sh.dur);
+    if (speed > 0) sh.dur = Math.min(sh.dur, travel / speed);
+    const x = lead.x + fx * travel * 0.5, z = lead.z + fz * travel * 0.5;
+    const span = (travel + len) * 0.5;
+    const pts = [-span, 0, span].map(t => ({ x: x + fx * t, y: 2, z: z + fz * t, obj: lead, w: 4, need: true }));
+    for (const o of live) if (o !== lead && WW.dist(x, z, o.x, o.z) < 200)
+      pts.push({ x: o.x, y: 2, z: o.z, obj: o, w: 0.65 });
+    const minR = Math.max(65, fillR(span * 2, 0.72), fillR(len, 0.28));
+    let best = -Infinity;
+    for (const side of [-1, 1]) for (const angle of [1.15, 1.65, 2.12]) for (const scale of [1, 1.4]) {
+      const a = h + side * angle, r = minR * scale;
+      _c.set(x + Math.cos(a) * r, Math.max(15, r * 0.18), z + Math.sin(a) * r);
+      _f.set(x, 0, z);
+      // On very narrow screens every candidate can sit outside the map.
+      const outside = _c.x < -120 || _c.x > W + 120 || _c.z < -120 || _c.z > H + 120;
+      const score = (WW.camDirector ? WW.camDirector.frameCheck(_c, _f, pts, lead) : 0) - 3 * (scale - 1) - (outside ? 1000 : 0);
+      if (score > best) {
+        best = score;
+        Object.assign(sh, { anchor: lead, cx: x, cz: z, r, a0: a, w: 0, centred: true, height: _c.y, side });
+      }
+    }
+  }
+
   function startShot(c) {
+    const previous = shot;
     shot = Object.assign({ t: 0, dur: 8 }, c);
     shot.side = Math.random() < 0.5 ? -1 : 1;
     const s = c.subj;
+    // Profile a flying boat as it lifts off the lagoon. A tail chase at
+    // water level looks down over the wing and hides the moment of lift.
+    if (c.kind === 'chase' && s && s.kind === 'flyingboat' && s.state === 'depart' && !forced) {
+      shot.launchPass = true;
+      shot.kP = shot.kL = 4;
+    }
+    if (previous && previous.story && c.story && previous.subj === s) shot.side = previous.wSide || previous.side;
+    if (previous && !c.nd && (c.kind === 'brace' || (c.arc && c.arc === previous.arc))) shot.hard = true;
     if (c.kind === 'orbit') {
       shot.w = (c.w || 0.1) * shot.side; shot.hgt = c.hgt || 0.28; // low: the horizon stays in frame
       // a line of action (the subject's target or attacker: c.loa / c.plane): the arc stays on one side of it
@@ -220,34 +263,15 @@ window.WW = window.WW || {};
       shot.r = shipR(s, 0.42); shot.y = 2.2 + s.stats.length * 0.04;
       shot.aFrom = 0.6 + Math.random() * 0.3; shot.aTo = shot.aFrom + 0.45 + Math.random() * 0.35; // radians off the bow
       // the outer side of the group (its other ships behind the subject), unless that side is shoal or blocked
-      shot.side = (s.x - fc.x) * rx + (s.z - fc.z) * rz >= 0 ? 1 : -1;
+      shot.side = c.matchSide || ((s.x - fc.x) * rx + (s.z - fc.z) * rz >= 0 ? 1 : -1);
       const mid = sd => h + sd * (shot.aFrom + shot.aTo) / 2;
       const score = sd => openness(s.x, s.z, mid(sd), shot.r) - (blocked(s, mid(sd), shot.r) ? 25 : 0);
       if (score(-shot.side) > score(shot.side) + 6) shot.side = -shot.side;
-    } else if (c.kind === 'wide') { // establishing: one fleet, low, from just outside it (its near ships big, the rest behind)
-      const win = WW.game && WW.game.state === 'victory' && WW.game.winner;
-      let nat = win || (Math.random() < 0.5 ? 'USN' : 'IJN');
-      if (!win && shotCount > 1) { // later: the fleet nearer the front line (either, when they are close)
-        const f = frontCentre(); let bd = 1e12;
-        for (const o of WW.world.ships) if (o.alive) { const d = WW.dist2(o.x, o.z, f.x, f.z) + Math.random() * 4e4; if (d < bd) { bd = d; nat = o.nation; } }
-      }
-      const g = WW.world.ships.filter(o => o.alive && !o.submerged && o.nation === nat);
-      const big = g.slice().sort((a, b) => b.stats.length - a.stats.length)[0];
-      const grp = big ? g.filter(o => WW.dist(o.x, o.z, big.x, big.z) < 220) : []; // its task group, not a straggler far off
-      let cx = 0, cz = 0, R = 0;
-      for (const o of grp) { cx += o.x / grp.length; cz += o.z / grp.length; }
-      for (const o of grp) R = Math.max(R, WW.dist(o.x, o.z, cx, cz));
-      if (!grp.length) { const f = sceneCentre(); cx = f.x; cz = f.z; R = 60; }
-      shot.cx = cx; shot.cz = cz; shot.centred = true;
-      shot.r = WW.clamp(R * 0.85 + 50, 80, 175);
-      const hd = big ? big.heading : 0; // side-on to the fleet's course, from the side with more open water
-      shot.a0 = hd + (openness(cx, cz, hd + Math.PI / 2, shot.r) >= openness(cx, cz, hd - Math.PI / 2, shot.r) ? 1 : -1) * Math.PI / 2;
-      shot.w = 0.008 * shot.side;
-    }
+    } else if (c.kind === 'wide' && !c.nd) fleetView(shot);
     lastKind = c.kind; lastSubj = s || null;
     if (s) { recent.push(s); if (recent.length > 3) recent.shift(); }
     recentCls.push(clsOf(c)); if (recentCls.length > 3) recentCls.shift();
-    if (c.hard) fadeReady = true; // a hard cut (story mode): no cross-fade
+    if (shot.hard) fadeReady = true; // a hard cut (story mode): no cross-fade
     snapNext = true; // cut (softened by a cross-fade, see afterRender)
   }
 
@@ -269,6 +293,14 @@ window.WW = window.WW || {};
       }
       case 'chase': {
         const h = s.heading !== undefined ? s.heading : 0, isPlane = sp.y > 0.5;
+        if (shot.launchPass) {
+          const u = shot.hS = shot.hS === undefined ? h : shot.hS + WW.angleDiff(shot.hS, h) * (1 - Math.exp(-rdt * 1.8));
+          const along = WW.lerp(8, -9, ease(k)), off = shot.side * Math.max(15, fillR(3.2, 0.24));
+          const dx = Math.cos(u), dz = Math.sin(u);
+          gP.set(sp.x + dx * along - dz * off, Math.max(5, sp.y + 2.5), sp.z + dz * along + dx * off);
+          gL.set(sp.x + dx * 2, sp.y, sp.z + dz * 2);
+          break;
+        }
         if (isPlane && s.pt && WW.storyShots && WW.storyShots.chase) { WW.storyShots.chase(shot, gP, gL, rdt); break; } // the run / dive framing (plane AND target in frame)
         const back = isPlane ? 20 * PFK : (s.stats ? s.stats.length : 10) * 1.2 + 10;
         if (shot.t === 0 || shot.sideT === undefined) { // choose the quarter with open water once
@@ -302,7 +334,7 @@ window.WW = window.WW || {};
         const a = shot.a0 + shot.w * shot.t;
         const past = shot.centred ? 0 : 0.15;   // a little past the action: the fleets in the middle distance, not on the horizon
         gL.set(shot.cx - Math.cos(a) * shot.r * past, 0, shot.cz - Math.sin(a) * shot.r * past);
-        gP.set(shot.cx + Math.cos(a) * shot.r, shot.r * (shot.centred ? 0.13 : 0.24), shot.cz + Math.sin(a) * shot.r);
+        gP.set(shot.cx + Math.cos(a) * shot.r, shot.height || shot.r * (shot.centred ? 0.13 : 0.24), shot.cz + Math.sin(a) * shot.r);
       }
     }
   }
@@ -408,7 +440,7 @@ window.WW = window.WW || {};
     init() {
       camera = WW.camera; cam.resize();
       if (typeof document !== 'undefined') makeFade();
-      WW.on('roundStart', () => { shot = null; forced = null; shotCount = 0; lastWide = -9; recent = []; recentCls = []; lastSunk = null; });
+      WW.on('roundStart', () => { shot = null; forced = null; shotCount = 0; lastSubj = null; lastKind = ''; lastWide = -9; recent = []; recentCls = []; lastSunk = null; });
       // The finale: a round that ends with a sinking cuts to the ship going down (an orbit, 0.5x for a beat), then a
       // coda on the survivors: the destroyer picking them up (endgame.js) or the boats round the wreck (lifeboats.js).
       WW.on('shipSunk', s => { if (s && WW.game && WW.game.state === 'battle') lastSunk = { s, x: s.x, z: s.z, at: performance.now() / 1000 }; });

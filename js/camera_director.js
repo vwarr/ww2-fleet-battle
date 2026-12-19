@@ -135,6 +135,7 @@ window.WW = window.WW || {};
     if (k === 'bomb') return 'Bombs falling on ' + s + sink;
     if (k === 'dive') return (e.src && e.src.obj ? sqOf(e.src.obj) : 'Dive bombers') + ' diving on ' + s + sink;
     if (k === 'sink') return s.replace(/^the /, 'The ') + ' is going down';
+    if (k === 'deck') return 'On the flight deck of ' + s;
     if (k === 'mag') return s.replace(/^the /, 'The ') + ': the magazine';
     return (k === 'shellbig' ? 'Heavy shells' : 'Shells') + ' inbound on ' + s + (e.src && e.src.obj ? ' from ' + nameOf(e.src.obj) : '') + sink;
   }
@@ -155,7 +156,7 @@ window.WW = window.WW || {};
     if (!(WW.game && WW.game.state === 'battle') || (WW.camNormandy && WW.camNormandy.on())) return;
     const pk = WW.camLook && WW.camLook.prefOk;   // (the after-battle reel: braces on its clip's ship only)
     for (const v of events()) {
-      if (v.t > 30 || (pk && !pk(v.target))) continue;
+      if (v.t > 10 || (pk && !pk(v.target))) continue;
       const e = v._f;
       add(e.pr, 'brace', v.target, { ev: e, hold: e.raw, dur: WW.clamp(v.tLast + BEAT, 4, 14), why: v.kind, label: labelOf(e) });
     }
@@ -227,9 +228,12 @@ window.WW = window.WW || {};
     const pts = bracePts(s, e), look = braceLook(s, e, _L), high = e.kind === 'dive' || e.kind === 'bomb';
     let best = null;
     const so = e.src && e.src.obj, duelSrc = so && so.stats && !so.removed && WW.dist(so.x, so.z, s.x, s.z) < 320 ? so : null;
+    // In a close melee, see over the near ship's superstructure. Leave
+    // enough height for it to move across the sight line during a salvo.
+    const crowded = WW.world.ships.some(o => o !== s && !o.removed && !o.submerged && WW.dist2(o.x, o.z, s.x, s.z) < 85 * 85);
     for (const dd of [55, 80, 105, 135, 160]) for (const sd of [1, -1]) for (const R of [fillR(len, 0.6) + 6, fillR(len, 0.42) + 8]) for (const hk of high ? [0.08, 0.2] : [0.12, 0.26]) {
       const az = th + sd * dd * Math.PI / 180;
-      _P.x = s.x + Math.cos(az) * R; _P.z = s.z + Math.sin(az) * R; _P.y = Math.max(3.5, R * hk + 2);
+      _P.x = s.x + Math.cos(az) * R; _P.z = s.z + Math.sin(az) * R; _P.y = Math.max(crowded ? 12 : 3.5, R * hk + 2);
       let sc = frameCheck(_P, look, pts, s);
       // (camera6: a ship trading hits with her (a gun duel, two destroyers' spreads): her waterline must not hide the
       // other's, whose hits come next; the survey's battleship duels braced over one hull with the other's hits behind it)
@@ -249,7 +253,7 @@ window.WW = window.WW || {};
     const s = shot.subj;
     if (!s || s.removed || !shot.pose) { const c = WW.cam.current(); gP.copy(c.P); gL.copy(c.L); shot.t = shot.dur; return true; }
     const e = (s.alive || s.sinking) ? forecastFor(s) : null;
-    if (e && shot.t < MAXB) { shot.ev = e; shot.doneAt = undefined; shot.dur = Math.max(shot.dur, Math.min(shot.t + e.lastReal + BEAT, MAXB + BEAT)); }
+    if (e && e.etaReal <= 10 && shot.t < MAXB) { shot.ev = e; shot.doneAt = undefined; shot.dur = Math.max(shot.dur, Math.min(shot.t + e.lastReal + BEAT, MAXB + BEAT)); }
     else if (shot.doneAt === undefined) { shot.doneAt = shot.t; shot.dur = shot.t + BEAT; }   // the last impact (or MAXB s of them): the beat, then free
     let P = shot.pose, a = P.az + 0.02 * shot.side * shot.t;   // a slow drift round the ship
     gP.set(s.x + Math.cos(a) * P.R, P.y, s.z + Math.sin(a) * P.R);
@@ -506,6 +510,7 @@ window.WW = window.WW || {};
     if (WW.cam.forced()) return;
     const shot = WW.cam._shot();
     if (sa) tickShipArc(shot);
+    if (shot && shot.kind === 'brace' && WW.cam.locked() && WW.camLook && WW.camLook.active()) return;
     const st = storyNow();
     // a carrier about to be struck: break into whatever arc runs (a clean cut; the old arc is closed, not resumed)
     const look = !!(WW.camLook && WW.camLook.owns());   // camera5: the look-ahead director picks the arcs (camera_lookahead.js)
@@ -546,6 +551,8 @@ window.WW = window.WW || {};
     }
     // the filler shots: the best candidate against the running shot's worth plus hysteresis
     const C = WW.cam._candidates(), A = about(shot), b = bestOf(C, A);
+    // Let quiet two-shot sequences play out unless a real attack opens.
+    if (b && b.pr < 7.5 && (shot.kind === 'wide' || shot.matchSide || (b.subj.state === 'depart' && shot.t < 9))) return;
     if (!b || b.pr < MIN_PR || (shot.t < 1.5 && b.pr < 11)) return;
     const w = worth(shot, C, A);
     let need = shot.t < MIN_T ? w + BIG : w + WW.lerp(2, 0.8, WW.clamp((shot.t - MIN_T) / Math.max(1, (shot.dur || 10) - MIN_T), 0, 1));
@@ -566,7 +573,11 @@ window.WW = window.WW || {};
       wideNext = false;
       // (camera5: a carrier hit known to land within 9 s: no establishing shot first, the brace on her; camera6: a battleship too)
       if (WW.camLook && WW.camLook.active()) for (const v of events()) if (v.target && (v.target.type === 'carrier' || v.target.type === 'battleship') && v.t > 1.5 && v.t < 9) { const e = v._f; return { kind: 'brace', subj: v.target, ev: e, hold: e.raw, pr: e.raw, dur: WW.clamp(v.tLast + BEAT, 4, 12), why: v.kind, label: labelOf(e) }; }
-      return { kind: 'wide', dur: 6 + Math.random() * 2, pr: 2 };
+      // Keep geography across the cut, or go straight to the next action.
+      const prev = WW.cam._shot();
+      if (WW.camScenes && WW.camScenes.bigNow() >= 8) return null;
+      const subject = prev && (prev.tship || prev.target || prev.subj);
+      return { kind: 'wide', anchor: subject && subject.stats ? subject : null, dur: 8 + Math.random() * 3, pr: 3 };
     }
     return null;
   }

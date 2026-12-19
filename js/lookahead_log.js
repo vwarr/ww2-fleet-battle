@@ -18,6 +18,9 @@ window.WW = window.WW || {};
   'use strict';
   const CHECK = 600, SCAN = 6;
   const L = WW.laLog = { on: false, dbg: !!window.__laDbg, ev: [], checks: [], CHECK, lidOf: p => p && p.lid, byLid: new Map() };
+  // Bomb projectiles are pooled and carry no owner. Remember the pilot at
+  // release so the planner can tell which member of a wave actually hits.
+  const bombers = new WeakMap();
   let lid = 0, downs = [], phaseOf = new Map();
   const battle = () => WW.game && WW.game.state === 'battle';
   const sid = s => (s && s.stats && !s.isBase ? 's' + s.id : s && s.isBase ? 'base' : null);
@@ -31,6 +34,7 @@ window.WW = window.WW || {};
   WW.on('weaponDropped', e => {
     if (!e || !e.proj) return;
     const o = e.plane;
+    if (L.on && e.kind === 'bomb') bombers.set(e.proj, pid(o));
     if (o && o.stats) rec('tfire', { s: sid(o), tg: who(o.target), x: r1(e.proj.x), z: r1(e.proj.z), h: e.proj.h });
     else rec('drop', { w: e.kind, p: pid(o), tg: who((o && (o.diveTgt || o.target)) || e.target), x: r1(e.proj.x), z: r1(e.proj.z) });
   });
@@ -38,13 +42,17 @@ window.WW = window.WW || {};
     if (!e) return;
     const o = e.proj && (e.proj.owner || e.proj.plane);
     const sh = e.ship && e.ship.stats ? e.ship : null;
-    rec('imp', { w: e.kind, src: who(o), hit: sid(e.ship), x: r1(e.x), z: r1(e.z), dud: !!e.dud, sx: sh ? r1(sh.x) : undefined, sz: sh ? r1(sh.z) : undefined });
+    rec('imp', { w: e.kind, src: e.kind === 'bomb' ? bombers.get(e.proj) || who(o) : who(o), hit: sid(e.ship), x: r1(e.x), z: r1(e.z), dud: !!e.dud, sx: sh ? r1(sh.x) : undefined, sz: sh ? r1(sh.z) : undefined });
   });
   WW.on('shipHit', e => { if (e && e.ship) rec('hit', { s: sid(e.ship), kind: e.kind || '', cal: e.cal || '', a: r1(e.amount || 0), x: r1(e.x || e.ship.x), z: r1(e.z || e.ship.z), sx: r1(e.ship.x), sz: r1(e.ship.z), hp: r1(e.ship.hp) }); });
   // a heavy / medium shell landing on a ship (the gun duels): its source
   WW.on('shellLanded', e => { if (e && e.ship && e.ship.stats && (e.cal === 'big' || e.cal === 'med')) { const o = e.proj && e.proj.owner; rec('sh', { src: who(o), hit: sid(e.ship), cal: e.cal, x: r1(e.x), z: r1(e.z), sx: r1(e.ship.x), sz: r1(e.ship.z) }); } });
   WW.on('shipSunk', s => { if (s) rec('sunk', { s: sid(s), x: r1(s.x), z: r1(s.z) }); });
   WW.on('magazine', e => { if (e && e.ship) rec('mag', { s: sid(e.ship), x: r1(e.ship.x), z: r1(e.ship.z) }); });
+  // A hangar fire can erupt without a corresponding bomb or heavy shell impact.
+  WW.on('deckHit', e => {
+    if (e && e.ship) rec('deck', { s: sid(e.ship), x: r1(e.x ?? e.ship.x), z: r1(e.z ?? e.ship.z), sx: r1(e.ship.x), sz: r1(e.ship.z) });
+  });
   WW.on('waveGo', e => { if (e) rec('go', { cv: sid(e.carrier), tg: who(e.target), nation: e.nation }); });
   // the plane's death (wrapped after aircraft.js; the original runs unchanged)
   if (WW.Plane) {
