@@ -135,6 +135,7 @@ js/camera_action.js     WW.camAction: bomb / torpedo hand-offs, over-the-shoulde
 js/camera_story_shots.js WW.storyShots: story-mode shot goals (chase, wingman, over-the-shoulder, side, water, high, deck, fall)
 js/camera_story.js      WW.camStory: story mode: follow one squadron / division through its mission
 js/camera_lookahead.js  WW.camLook: the look-ahead director: arcs chosen by their known outcome (the default)
+js/camera_narrative.js  WW.camNarrative: Pacific 4-act pacing brain, dynamic lens FOV, shockwave shake, 2-shot victory epilogue
 js/camera_finder.js     WW.camFinder: imminent-action finder (attacks about to happen, by eta and drama)
 js/camera_follow.js     WW.camFollow: keys F / Tab / 8 / 9, the follow label, finder candidates for the director
 js/camera_score.js      WW.camScore: one director score (the drama ladder), re-evaluation of the running shot with hysteresis

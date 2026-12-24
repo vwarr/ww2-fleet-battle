@@ -17,12 +17,18 @@ window.WW = window.WW || {};
   const ok = p => p && !p.removed && p.alive;
   const VALUE = { carrier: 1.6, battleship: 1.4, cruiser: 1.1, destroyer: 0.8, submarine: 0.6, pt: 0.4 };
   const TOP = { carrier: 7, battleship: 6, cruiser: 5, destroyer: 4, submarine: 2.5, pt: 2 };
-  const hits = new Map(), strad = new Map(), fired = new Map(), hitBy = new Map(), crit = new Map();   // ship -> [wall times] / { at, target } / { at, kind } / wall time of a magazine or deck explosion
+  const hits = new Map(), strad = new Map(), fired = new Map(), hitBy = new Map(), crit = new Map(), catMap = new Map();   // ship -> [wall times] / { at, target } / { at, kind } / wall time / cataclysm metadata
   let bombard = { at: -1e9, by: null }, scrambleAt = -1e9, lastInt = -1e9;
-  const ST = { interrupts: 0, duels: 0, profiles: 0, aa: 0, base: 0 };
+  const ST = { interrupts: 0, duels: 0, profiles: 0, cataclysms: 0, aa: 0, base: 0 };
   const recent = (m, s, win) => { const a = m.get(s); if (!a) return 0; const now = wall(); let n = 0; for (const w of a) if (now - w < win) n++; return n; };
   const push = (m, s) => { const a = m.get(s) || m.set(s, []).get(s); a.push(wall()); if (a.length > 12) a.shift(); };
   const base = () => (WW.islandBase && WW.islandBase.base) || null;
+  function sinkHoldReal(s) {
+    const rate = (WW.camFinder && WW.camFinder.rate && WW.camFinder.rate()) || (((WW.time && WW.time.base) || 0.31) * ((WW.time && WW.time.scale) || 1));
+    const leftSim = Math.max(3.5, (s.sinkDur || 8.5) - (s.sinkT || 0) - 1.2);
+    const big = s.type === 'carrier' || s.type === 'battleship' || s.type === 'cruiser' || s.broken;
+    return WW.clamp(leftSim / Math.max(0.08, rate), big ? 15 : 12, big ? 28 : 23);
+  }
 
   // ---------- events ----------
   WW.on('shellFired', e => { if (e && e.ship && e.proj && e.proj.target && !e.proj.target.isBase && (e.cal === 'big' || e.cal === 'med')) fired.set(e.ship, { at: wall(), target: e.proj.target }); });
@@ -38,25 +44,49 @@ window.WW = window.WW || {};
     else if (e.kind === 'airRaid') interrupt({ kind: 'base', subj: e.base, threat: e.by && e.by.alive ? e.by : null, dur: 12 + Math.random() * 4, pr: 8.5, why: 'raid', interrupt: true });
     else if (e.kind === 'scramble') scrambleAt = wall();
   });
-  WW.on('roundStart', () => { hits.clear(); strad.clear(); fired.clear(); hitBy.clear(); crit.clear(); bombard = { at: -1e9, by: null }; scrambleAt = -1e9; lastInt = -1e9; });
+  WW.on('roundStart', () => { hits.clear(); strad.clear(); fired.clear(); hitBy.clear(); crit.clear(); catMap.clear(); bombard = { at: -1e9, by: null }; scrambleAt = -1e9; lastInt = -1e9; });
   // the interrupts: a ship going down or blowing up cuts in at once (the lock decides whether the running shot allows it)
   function interrupt(c) {
     if (!WW.cam || !WW.cam.interrupt) return;
     // (the after-battle reel, WW.camLook.prefer(): about its clip's ship, or a carrier / battleship going down or blowing up)
-    if (WW.camLook && WW.camLook.prefOk && !WW.camLook.prefOk(c.subj, c.subj && (c.subj.type === 'carrier' || c.subj.type === 'battleship') && c.pr >= 10)) return;
+    if (WW.camLook && WW.camLook.prefOk && !WW.camLook.prefOk(c.subj, c.subj && (c.subj.type === 'carrier' || c.subj.type === 'battleship') && (c.pr >= 10 || c.cataclysm))) return;
     const now = wall();
-    if (c.pr < 11 && now - lastInt < 15) return;        // at most one interrupt per 15 s, unless it is the biggest kind
+    if (!c.cataclysm && c.pr < 11 && now - lastInt < 15) return; // at most one interrupt per 15 s, unless it is a cataclysm or the biggest kind
     if (WW.cam.interrupt(c)) { lastInt = now; ST.interrupts++; }
   }
+  const slowmo = tier => { if (!(WW.camNormandy && WW.camNormandy.on()) && WW.camAction && WW.camAction.slowmo) WW.camAction.slowmo(null, 0, tier); };
   WW.on('shipSunk', s => {
-    if (!s || s.removed || !(WW.game && WW.game.state === 'battle')) return;
+    if (!s || s.removed || s.isLand || !(WW.game && WW.game.state === 'battle')) return;
+    const shot = WW.cam && WW.cam._shot && WW.cam._shot();
+    if (shot && shot.subj === s && shot.kind === 'cataclysm' && shot.why === 'mag' && shot.t < 7) return;
     const big = s.type === 'carrier' || s.type === 'battleship';
-    interrupt({ kind: 'profile', subj: s, pr: big ? 11 : s.type === 'cruiser' ? 10 : 9, dur: (big ? 11 : 9) + Math.random() * 3, interrupt: true });
+    const onBrace = !!(shot && shot.subj === s && shot.kind === 'brace');
+    interrupt({ kind: 'profile', subj: s, cataclysm: big || !!s.broken || (onBrace && s.type === 'cruiser'), pr: big ? 11 : s.type === 'cruiser' ? 10 : 9, dur: sinkHoldReal(s), interrupt: true });
   });
-  // a magazine: wide and a little high, the whole column in frame (fx_critical.js); a deck load / hangar going up: the
-  // flight deck from off the quarter (the director's strongest cuts after a sinking)
-  WW.on('magazine', e => { if (e && e.ship && !e.ship.removed) { crit.set(e.ship, wall()); interrupt({ kind: 'orbit', subj: e.ship, r: e.ship.stats.length * 2.2 + 36, dur: 11 + Math.random() * 3, w: 0.035, hgt: 0.32, pr: 11, interrupt: true }); } });
-  WW.on('deckHit', e => { if (e && e.ship && !e.ship.removed && e.ship.alive) { crit.set(e.ship, wall()); interrupt({ kind: 'orbit', subj: e.ship, r: e.ship.stats.length * 1.8 + 24, dur: 10 + Math.random() * 3, w: 0.04, hgt: 0.24, pr: e.hangar || e.load >= 6 ? 10.5 : 10, interrupt: true }); } });
+  // a magazine: low-horizon hero mushroom wide (fx_critical.js); a deck load / hangar going up: quartering flight-deck chain sweep
+  WW.on('magazine', e => {
+    const s = e && e.ship; if (!s || s.removed || s.isLand) return;
+    const now = wall(); catMap.set(s, { at: now, why: 'mag' }); crit.set(s, now); slowmo(3);
+    interrupt({ kind: 'cataclysm', why: 'mag', subj: s, cataclysm: true, pr: 11.5, dur: 14 + Math.random() * 3, interrupt: true });
+  });
+  WW.on('deckHit', e => {
+    const s = e && e.ship; if (!s || s.removed || !s.alive || s.isLand) return;
+    const now = wall(), load = e.load || 4, hangar = !!e.hangar;
+    catMap.set(s, { at: now, why: 'deck', load, hangar }); crit.set(s, now); slowmo(3);
+    interrupt({ kind: 'cataclysm', why: 'deck', subj: s, load, hangar, cataclysm: true, pr: hangar || (e.load || 0) >= 6 ? 11.2 : 10.6, dur: WW.clamp(12 + load * 1.1, 14, 21), interrupt: true });
+  });
+  function onBreakOrCapsize(e) {
+    const s = e && e.ship; if (!s || s.removed || s.isLand || !(WW.game && WW.game.state === 'battle')) return;
+    const now = wall(), prev = catMap.get(s);
+    if (!(prev && prev.why === 'mag' && now - prev.at < 8)) catMap.set(s, { at: now, why: 'break' });
+    const shot = WW.cam && WW.cam._shot && WW.cam._shot();
+    if (shot && shot.subj === s && shot.kind === 'cataclysm' && shot.why === 'mag') return;
+    const cap = s.type === 'carrier' || s.type === 'battleship';
+    if (cap || s.type === 'cruiser') slowmo(cap ? 3 : 2);
+    interrupt({ kind: 'profile', subj: s, cataclysm: true, pr: cap ? 11.3 : 10.4, dur: sinkHoldReal(s), interrupt: true });
+  }
+  WW.on('shipBreak', onBreakOrCapsize);
+  WW.on('capsize', onBreakOrCapsize);
 
   // ---------- candidates (camera.js candidates(): WW.camHooks) ----------
   function attackers(s, R) { const out = []; for (const p of WW.world.planes) if (ok(p) && p.nation !== s.nation && (p.target === s || p.diveTgt === s || p.outTgt === s) && (p.phase || p.state === 'attack') && WW.dist2(p.x, p.z, s.x, s.z) < R * R) out.push(p); return out; }
@@ -64,10 +94,14 @@ window.WW = window.WW || {};
     const now = wall();
     for (const s of WW.world.ships) {
       if (s.removed) continue;
-      // a sinking: the biggest moment at first, worth less as she settles (camera4: a forecast hit elsewhere then wins)
-      if (s.sinking && (s.sinkT || 0) < 7) { add(10 + (VALUE[s.type] >= 1.4 ? 1 : 0) - Math.max(0, (s.sinkT || 0) - 3) * 0.8, 'profile', s, { dur: dur(9, 12) }); continue; }
+      const cm = catMap.get(s);
+      if (cm && cm.why === 'mag' && now - cm.at < 7) { add(11.4, 'cataclysm', s, { why: 'mag', cataclysm: true, dur: dur(13, 16) }); continue; }
+      // a sinking: held through her full plunge (with a priority lift around the final plunge window)
+      const sd = s.sinkDur || 8.5, st = s.sinkT || 0;
+      if (s.sinking && st < sd - 1.8) { add(10 + (VALUE[s.type] >= 1.4 ? 1 : 0) - Math.min(1.6, Math.max(0, st - 3) * 0.35) + (st > sd - 5 ? 0.8 : 0), 'profile', s, { dur: sinkHoldReal(s) }); continue; }
       if (!s.alive || s.submerged) continue;
-      const cr = crit.get(s); if (cr && now - cr < 20) add(9.6 + (VALUE[s.type] || 1) * 0.3 - Math.max(0, now - cr - 5) * 0.25, 'orbit', s, { r: s.stats.length * 1.8 + 24, dur: dur(11, 14), w: 0.04, hgt: 0.24 });   // the deck still going up
+      const cr = crit.get(s);
+      if (cr && now - cr < 22) { const why = (cm && cm.why) || 'deck'; add(10.2 + (VALUE[s.type] || 1) * 0.4 - Math.max(0, now - cr - 6) * 0.2, 'cataclysm', s, { why, load: cm && cm.load, hangar: cm && cm.hangar, cataclysm: true, dur: dur(13, 17) }); }
       const f = fired.get(s), t = f && f.target;
       if (f && now - f.at < 8 && t && t.alive && !t.removed && WW.dist(s.x, s.z, t.x, t.z) < 220) {
         const h = recent(hits, t, 10), st = recent(strad, t, 8);
@@ -97,8 +131,8 @@ window.WW = window.WW || {};
     let best = 0;
     for (const s of WW.world.ships) {
       if (s.removed) continue;
-      if (s.sinking && (s.sinkT || 0) < 6) best = Math.max(best, 10);
-      const cr = crit.get(s); if (cr && now - cr < 15) best = Math.max(best, 10);
+      if (s.sinking && (s.sinkT || 0) < (s.sinkDur || 8.5) - 1.8) best = Math.max(best, 10);
+      const cr = crit.get(s); if (cr && now - cr < 18) best = Math.max(best, 10.5);
       if (!s.alive) continue;
       if (recent(hits, s, 6)) best = Math.max(best, 7.5 + (VALUE[s.type] || 1));
       const h = hitBy.get(s); if (h && now - h.at < 6) best = Math.max(best, 7 + (VALUE[s.type] || 1));
@@ -124,6 +158,10 @@ window.WW = window.WW || {};
       ST.profiles++;
       const h = s.heading || 0; shot.side = openSide(s.x, s.z, h + Math.PI / 2, s.stats.length * 2.2);
       shot.kP = 0.8; shot.kL = 1.2;
+    } else if (shot.kind === 'cataclysm') {
+      ST.cataclysms = (ST.cataclysms || 0) + 1;
+      shot.side = openSide(s.x, s.z, (s.heading || 0) + Math.PI / 2, s.stats.length * 3);
+      shot.kP = 1.4; shot.kL = 1.8;
     } else if (shot.kind === 'aa') { ST.aa++; shot.kP = 3; shot.kL = 2.5; }
     else if (shot.kind === 'base') { ST.base++; shot.kP = 0.7; shot.kL = 0.9; shot.side = Math.random() < 0.5 ? -1 : 1; }
   }
@@ -147,18 +185,41 @@ window.WW = window.WW || {};
         if (t && !t.alive && !t.sinking) shot.dur = Math.min(shot.dur, shot.t + 2);
         return true;
       }
-      case 'profile': { // low and wide, side on, drifting slowly along the hull
+      case 'cataclysm': { // low-horizon hero mushroom wide ('mag') or quartering flight-deck chain-explosion sweep ('deck')
+        if (s.sinking && (s.sinkT || 0) < (s.sinkDur || 8.5) - 2.0 && shot.t < 24) shot.dur = Math.max(shot.dur, shot.t + 1.5);
+        const len = s.stats.length, side = shot.side || 1;
+        if (shot.why === 'mag') {
+          const h = shot.hS === undefined ? (shot.hS = s.heading || 0) : shot.hS;
+          const baseR = Math.max(88, len * 2.6 + 46), r = baseR * (0.88 + 0.16 * Math.min(1, shot.t / Math.max(10, shot.dur)));
+          const a = h + side * (1.25 + 0.22 * (shot.t / Math.max(10, shot.dur)));
+          gP.set(s.x + Math.cos(a) * r, 10 + len * 0.16, s.z + Math.sin(a) * r);
+          const colY = 15 + len * 0.22;
+          gL.set(s.x, colY, s.z);
+          shot.aim = (shot.aim || V()).set(s.x, colY, s.z);
+        } else {
+          const h = s.heading || 0, k = Math.min(1, shot.t / Math.max(10, shot.dur));
+          const r = Math.max(84, fillR(len, 0.3) + 22);
+          const a = h + side * WW.lerp(0.72, 2.05, k);
+          gP.set(s.x + Math.cos(a) * r, 12 + len * 0.16, s.z + Math.sin(a) * r);
+          gL.set(s.x, 16, s.z);
+          shot.aim = (shot.aim || V()).set(s.x, 16.5, s.z);
+        }
+        return true;
+      }
+      case 'profile': { // low and wide, side on, drifting slowly along the hull through her final plunge
+        const big = s.type === 'carrier' || s.type === 'battleship' || s.type === 'cruiser' || s.broken;
+        if (big && s.sinking && (s.sinkT || 0) < (s.sinkDur || 8.5) - 1.8 && shot.t < 28) shot.dur = Math.max(shot.dur, shot.t + 1.2);
         const len = s.stats.length, h = shot.hS === undefined ? (shot.hS = s.heading || 0) : shot.hS;
-        const fx = Math.cos(h), fz = Math.sin(h), r = fillR(len, 0.5) + 6;
+        const fx = Math.cos(h), fz = Math.sin(h), r = s.broken ? fillR(len, 0.44) + 10 : fillR(len, 0.5) + 6;
         const along = (shot.t / Math.max(8, shot.dur) - 0.5) * len * 0.8;
-        gP.set(s.x - fz * shot.side * r + fx * along, 3.2 + len * 0.05, s.z + fx * shot.side * r + fz * along);
+        gP.set(s.x - fz * (shot.side || 1) * r + fx * along, 3.2 + len * 0.05, s.z + fx * (shot.side || 1) * r + fz * along);
         gL.set(s.x, 1.5, s.z);
         shot.aim = (shot.aim || V()).set(s.x, 1.5 + len * 0.06, s.z);
         return true;
       }
       case 'aa': { // from the deck, looking up at the attackers through the flak
         const at = s.alive ? attackers(s, 180) : [];
-        let a = shot.att && ok(shot.att) && at.indexOf(shot.att) >= 0 ? shot.att : null;
+        let a = shot.att && ok(shot.att) && (at.indexOf(shot.att) >= 0 || WW.dist2(shot.att.x, shot.att.z, s.x, s.z) < 420 * 420) ? shot.att : null;
         if (!a && at.length) { let bd = 1e9; for (const p of at) { const d = WW.dist2(p.x, p.z, s.x, s.z); if (d < bd) { bd = d; a = p; } } shot.att = a; }
         const len = s.stats.length, h = s.heading, fx = Math.cos(h), fz = Math.sin(h), top = (TOP[s.type] || 4) + 1.8;
         gP.set(s.x - fx * len * 0.25, top, s.z - fz * len * 0.25);
@@ -197,5 +258,9 @@ window.WW = window.WW || {};
     const c = openness(s.x, s.z, sides[0], r) >= openness(s.x, s.z, sides[1], r) ? sides[0] : sides[1];
     return c - Math.sign(w) * sweep / 2;
   }
-  WW.camScenes = { start, goal, orbitArc, bigNow, attackers, firedBy: s => fired.get(s) || null, recentHits: (s, win) => recent(hits, s, win), stats: ST, _hits: hits, _strad: strad };
+  WW.camScenes = {
+    start, goal, orbitArc, bigNow, attackers,
+    isCataclysm: s => { const c = catMap.get(s); return !!(c && wall() - c.at < (c.why === 'deck' ? 22 : 16)); },
+    firedBy: s => fired.get(s) || null, recentHits: (s, win) => recent(hits, s, win), stats: ST, _hits: hits, _strad: strad, _cat: catMap
+  };
 })(window.WW);

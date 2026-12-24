@@ -59,7 +59,7 @@ window.WW = window.WW || {};
       if (sk === 'deck') return L.state === 'takeoff' && L.carrier && L.carrier.alive;
       if (sk === 'wing') return air && !!wingOf({ subj: L, group });
       if (sk === 'ots') return air && !!tgtOf(L) && L.ordnance;
-      if (sk === 'water') return air && L.kind === 'torpedo' && L.y < 8 && (L.phase === 'run' || L.sk === 'anvil'); // at wave height only
+      if (sk === 'water') return air && L.kind === 'torpedo' && L.y < 14 && (L.phase === 'run' || L.sk === 'anvil'); // at wave height only
       if (sk === 'side' || sk === 'chase') return air || L.state === 'landing';
       return true;
     },
@@ -85,17 +85,19 @@ window.WW = window.WW || {};
         case 'ots': {
           const T = tgtOf(L);
           if (T) shot.tP = (shot.tP || V()).set(T.x, 2, T.z);
-          const tp = shot.tP || _t.set(L.x + Math.cos(L.heading) * 100, 0, L.z + Math.sin(L.heading) * 100);
+          const tp = shot.tP || _v.set(L.x + Math.cos(L.heading) * 100, 0, L.z + Math.sin(L.heading) * 100);
           _t.set(tp.x - L.x, 0, tp.z - L.z);
+          const hd = _t.length(), steep = Math.atan2(Math.max(0, ly - 2), Math.max(12, hd));
           const tw = Math.atan2(_t.z, _t.x), off = WW.clamp(WW.angleDiff(L.heading, tw), -0.6, 0.6); // over the shoulder: never far off the plane's own heading (anvil turns)
           const h = smoothH(shot, L.heading + off, rdt, 1.4);
           _f.set(Math.cos(h), 0, Math.sin(h)); _r.set(-_f.z, 0, _f.x);
-          gP.set(L.x - _f.x * 15 * FK + _r.x * shot.side * 4 * FK, ly + 5.5 * FK, L.z - _f.z * 15 * FK + _r.z * shot.side * 4 * FK);
-          const d = Math.min(_t.length(), 160);
+          const back = 18 * FK;
+          gP.set(L.x - _f.x * back + _r.x * shot.side * 4 * FK, ly + (4.8 + 4.5 * Math.sin(steep)) * FK, L.z - _f.z * back + _r.z * shot.side * 4 * FK);
+          const d = Math.min(hd, 160);
           gL.set(L.x + _f.x * d, Math.max(1.5, ly * (1 - d / 160)), L.z + _f.z * d);
-          // (camera5: the target nearer than ~170 u: the composed point moves toward it, so the ship is not a speck at the top
-          // edge but shares the frame with the plane)
-          const wT = T ? WW.clamp(1.2 - _t.length() / 140, 0, 0.45) : 0;
+          // (camera5: the target nearer than ~170 u: the composed point moves toward it, scaled down when high and steep so
+          // compose() looks over the bomber's shoulder down at the ship with both plane and target inside the frame)
+          const wT = T ? WW.clamp(1.15 - hd / 150, 0, 0.32) * WW.clamp(1 - steep / 0.75, 0.12, 1) : 0;
           shot.aim.set(L.x + (tp.x - L.x) * wT, ly + (2 - ly) * wT, L.z + (tp.z - L.z) * wT);
           break;
         }
@@ -146,9 +148,9 @@ window.WW = window.WW || {};
           const dist = Math.max(1, _t.length()); _t.multiplyScalar(1 / dist);
           if (shot.u === undefined) shot.u = _t.clone(); else shot.u.lerp(_t, 1 - Math.exp(-rdt * 0.5)).normalize();
           const u = shot.u, far = Math.min(dist, 260);
-          // well behind and above the strike, looking down the line of its run: strike in front, the enemy beyond, horizon on top
-          gP.set(C.x - u.x * 100 - u.z * shot.side * 36, Math.max(C.y, 20) + 30, C.z - u.z * 100 + u.x * shot.side * 36);
-          gL.set(C.x + u.x * far * 0.6, 0, C.z + u.z * far * 0.6);
+          // behind and above the strike, looking down the line of its run: strike in front, the enemy beyond, horizon in the upper third
+          gP.set(C.x - u.x * 76 - u.z * shot.side * 30, Math.min(36, Math.max(C.y + 10, 18)), C.z - u.z * 76 + u.x * shot.side * 30);
+          gL.set(C.x + u.x * far * 0.6, Math.min(8, C.y * 0.25), C.z + u.z * far * 0.6);
           shot.aim.set(C.x + u.x * far * 0.35, C.y * 0.5, C.z + u.z * far * 0.35);
           break;
         }

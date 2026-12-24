@@ -33,9 +33,10 @@ window.WW = window.WW || {};
   // what the shot is committed to right now: null, or { why, release } (release: never pre-empt)
   function state(shot) {
     if (!shot || (shot.user && !shot.fkey) || shot.pr >= 99) return null; // the user's and the tests' shots are their own business (F's pick, fkey, keeps the lock)
-    if (shot.stage === 'hold') return shot.st < (shot.hold || 0) ? { why: 'hold', release: true } : null; // the beat on the result, then free
+    if (shot.stage === 'hold') return shot.st < (shot.hold || 0) ? { why: 'hold', release: shot.st < 1.2 } : null; // the beat on the result (cataclysms may pre-empt after 1.2 s)
     if (shot.stage) return { why: shot.stage, release: true }; // a bomb / torpedo hand-off in flight
     if (shot.nd) return WW.camNormandy ? WW.camNormandy.lock(shot) : null; // Normandy's shots: a ramp held until the men are off (camera_normandy.js)
+    if (shot.kind === 'cataclysm') return shot.t < Math.min(shot.dur - 1, 13) ? { why: 'cataclysm', release: shot.t < 7 } : null;
     if (shot.kind === 'brace' && shot.ev) { // camera_director.js: a ship braced for an impact, held to it and its beat
       if (shot.doneAt === undefined) return { why: 'impact', release: shot.ev.etaReal < 1.5 };
       return shot.t < shot.doneAt + 1.5 ? { why: 'beat', release: true } : null;
@@ -61,7 +62,13 @@ window.WW = window.WW || {};
     if (s.stats && !s.isLand) { // (a wrecked landing craft is 'sinking' with no sinkT: never a lock)
       const u = salvo.get(s); // a gun-duel shot holds its first salvo to the splashes (not a running duel for ever: 12 s at most)
       if (shot.kind === 'duel' && shot.t < 12 && u && wall() < u) return { why: 'salvo', release: false };
-      if (s.sinking && (s.sinkT || 0) < 6) return { why: 'sinking', release: false };
+      if (s.sinking) {
+        const big = s.type === 'carrier' || s.type === 'battleship' || s.type === 'cruiser' || s.broken;
+        const sd = s.sinkDur || 8.5, st = s.sinkT || 0;
+        if (st < sd - 2.0 && shot.t < (big ? 26 : 22)) {
+          return { why: 'sinking', release: big && st > sd - 4.8 && st < sd - 2.2 };
+        }
+      }
     }
     return null;
   }

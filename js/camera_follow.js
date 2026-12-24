@@ -230,7 +230,7 @@ window.WW = window.WW || {};
     if (sto) { // the lead's own attack ahead (a wave-mate's only while the lead still carries its weapon)
       const L = sto.lead, it = WW.camFinder && (L.kind === 'fighter' || L.ordnance ? WW.camFinder.about(L) : WW.camFinder.list().find(i => i.subj === L) || null);
       const tail = it && it.etaReal >= 3 ? '  ·  ' + say(it) : '';
-      if (!sto.begun) return sto.user || sto.item ? 'Next: ' + (it ? say(it) : nameOf(sto.lead)) : '';
+      if (!sto.begun) return sto.user ? 'Next: ' + (it ? say(it) : nameOf(sto.lead)) : '';
       return 'Following ' + nameOf(sto.lead) + tail;
     }
     return '';

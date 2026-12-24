@@ -169,6 +169,7 @@ window.WW = window.WW || {};
   function retry() { if (capQ && performance.now() / 1000 - capQ.t < 16 && performance.now() / 1000 - capT > 12) { const e = capQ.e; capQ = null; caption(e); } }
 
   // ---------- camera candidates ----------
+  const basePt = b => (b._camPt && b._camPt.x === b.x && b._camPt.z === b.z ? b._camPt : (b._camPt = { x: b.x, z: b.z, y: 0, diorama: true }));
   (WW.camHooks = WW.camHooks || []).push((add, dur) => {
     const b = WW.islandBase && WW.islandBase.base; if (!b) return;
     let raid = false;
@@ -177,8 +178,8 @@ window.WW = window.WW || {};
       if (p.target === b && p.ordnance && WW.dist2(p.x, p.z, b.x, b.z) < 140 * 140) raid = true;
       if (p.carrier === b && (p.rwPh === 'roll' || p.rwPh === 'climb') && p.variant && WW.landAir.VAR[p.variant].model) add(6.5, 'chase', p, { dur: dur(12, 15) });
     }
-    if (raid && !WW.camScenes) add(7.5, 'orbit', { x: b.x, z: b.z, y: 0 }, { r: 80, dur: dur(14, 18), w: 0.045, hgt: 0.32 }); // (camera_scenes.js: the elevated base shot)
-    else if (!raid && b.facilities.some(f => f.out && WW.time.now - f.outAt < 90)) add(5, 'orbit', { x: b.x, z: b.z, y: 0 }, { r: 70, dur: dur(13, 17), w: 0.04, hgt: 0.3 });
+    if (raid && !WW.camScenes) add(7.5, 'orbit', basePt(b), { r: 80, dur: dur(14, 18), w: 0.045, hgt: 0.32 }); // (camera_scenes.js: the elevated base shot)
+    else if (!raid && b.facilities.some(f => f.out && WW.time.now - f.outAt < 90)) add(5, 'orbit', basePt(b), { r: 70, dur: dur(13, 17), w: 0.04, hgt: 0.3 });
   });
 
   // ---------- the bombardment on screen: heavy shells throw up earth, the fuel farm goes up in a fireball ----------
@@ -200,7 +201,7 @@ window.WW = window.WW || {};
   // the director: an island under the guns (shells landing in the last few seconds) beats a burning base
   (WW.camHooks = WW.camHooks || []).push((add, dur) => {
     const b = WW.islandBase && WW.islandBase.base;
-    if (b && WW.time.now - (b.shelledT || -1e9) < 6) add(8, 'orbit', { x: b.x, z: b.z, y: 0 }, { r: 75, dur: dur(14, 18), w: 0.04, hgt: 0.3 });
+    if (b && WW.time.now - (b.shelledT || -1e9) < 6) add(8, 'orbit', basePt(b), { r: 75, dur: dur(14, 18), w: 0.04, hgt: 0.3 });
   });
 
   WW.on('baseBuilt', onBuilt);

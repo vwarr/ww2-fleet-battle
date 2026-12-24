@@ -102,7 +102,7 @@ window.WW = window.WW || {};
     const now = WW.time.now;
     scrambles = scrambles.filter(e => now - e.sim < 40);
     for (const p of WW.world.planes) {
-      if (!airborne(p) && !(ok(p) && p.state === 'takeoff')) continue;
+      if (!airborne(p) && !(ok(p) && p.state === 'takeoff' && (p.deckPh === 'run' || p.rwPh === 'roll'))) continue;
       if (p.kind === 'fighter' && !p.target && p.wing === 0 && p.element) {
         if (scrambles.some(e => e.carrier === p.carrier)) add(p, 8, 'cap');
         else if (p.state === 'attack' && p.foe && p.foe.kind !== 'fighter') add(p, 6, 'cap');
@@ -203,7 +203,7 @@ window.WW = window.WW || {};
     launch: [['deck', 3], ['high', 1], ['side', 1]],
     form: [['side', 3], ['high', 1], ['chase', 2], ['wing', 2]],
     transit: [['chase', 3], ['wing', 3], ['side', 2]],      // the context (the ships) comes from the transit's ship cutaways (pick())
-    bandits: [['ots', 4], ['chase', 2], ['wing', 2]],
+    bandits: [['ots', 4], ['chase', 2], ['wing', 2], ['side', 2]],
     attack: [['chase', 3], ['ots', 4], ['water', 2]],      // never the high shot: the drop must be in frame (the chase frames the target too)
     after: [['chase', 3], ['side', 2], ['high', 1]],
     home: [['high', 1], ['side', 2], ['chase', 2]],
@@ -238,6 +238,10 @@ window.WW = window.WW || {};
     const live = s => s && s.alive && !s.removed && !s.submerged && WW.world.ships.indexOf(s) >= 0 ? s : null; // a ship, not the island base or a flying boat's home
     const going = s => s && s.sinking && !s.removed && WW.world.ships.indexOf(s) >= 0 ? s : null;   // (camera6: the target going down, not the carrier home)
     return live(p.target) || live(p.wave && p.wave.target) || going(p.target) || going(p.wave && p.wave.target) || live(p.carrier) || null;
+  }
+  function targetCataclysm(L) {
+    const T = (S && S.laTarget) || (L && (L.diveTgt || L.outTgt || L.target || (L.wave && L.wave.target)));
+    return !!(T && T.stats && !T.removed && (T.sinking || (WW.camScenes && WW.camScenes.isCataclysm && WW.camScenes.isCataclysm(T))));
   }
   // camera4 (strict, a strike with the director): only a wingman still committed to the attack and close to where the
   // protagonist fell (it carries the story to the drop); else the arc ends with its protagonist
@@ -306,10 +310,10 @@ window.WW = window.WW || {};
       return { kind: 'orbit', subj: s, r: s.stats.length * 1.5 + 18, dur: CUTAWAY, w: 0.05, story: true, cutaway: true };
     }
     S.cutaway = null;
-    if (S.dive && !S.dive.shown && diving(S.dive.m)) { // the dive: chase the diver down, in slow motion while it dives, held to the bomb's impact (camera_lock.js, the hand-off)
+    if (S.dive && !S.dive.shown && diving(S.dive.m)) { // the dive: chase the diver down, held to the bomb's impact (camera_lock.js, the hand-off)
       const m = S.dive.m; S.dive.shown = true; S.last = 'dive';
       log.push({ sk: 'dive', kind: 'story', phase: 'attack', at: now, dur: 12, hard: true, lead: m === S.lead ? 'dive lead' : 'dive wing' });
-      if (WW.camAction && WW.camAction.slowmo) WW.camAction.slowmo(() => diving(m), 10);
+      if (WW.camNarrative && WW.camNarrative.opts && WW.camNarrative.opts.diveSlow && WW.camAction && WW.camAction.slowmo) WW.camAction.slowmo(() => diving(m), 10);
       return { kind: 'story', sk: 'chase', subj: m, group: [m], nation: S.nation, dur: 12, story: true, hard: true, kP: 4.5, kL: 4.5, back: 18 }; // a hard cut: no cross-fade over the push-over
     }
     const L = S.lead;
@@ -318,6 +322,7 @@ window.WW = window.WW || {};
     if (S.phase === 'attack' || (S.mission === 'strike' && L.kind !== 'fighter' && !L.ordnance)) S.hadAttack = true;   // (its weapon gone: the attack happened, filmed or not)
     if (S.phase === 'home' && S.homeAt === undefined) S.homeAt = now;
     const age = now - S.t0;
+    if (!S.user && S.hadAttack && (S.phase === 'after' || S.phase === 'home') && targetCataclysm(L)) { S.ending = 2; end(true, 'complete'); return null; }
     // (camera4: an arc told to its climax closes soon after: a shot or two of the way home, not the whole flight back)
     // (camera5, the look-ahead: nothing more is coming on the target: the arc ends on its outcome, no flight home and no
     // closing high shot; the director's establishing shot or the next arc follows)
@@ -330,18 +335,21 @@ window.WW = window.WW || {};
     // End an uneventful automatic patrol at a shot boundary. Keep a planned
     // strike, a rescue and an explicit follow intact. The finder can reacquire
     // this flight when its next engagement actually opens.
-    const quiet = S.phase === 'transit' || S.phase === 'form' || S.phase === 'home';
+    const fbFar = L.kind === 'flyingboat' && S.phase === 'bandits' && !WW.world.planes.some(q => ok(q) && q.foe === L && WW.dist2(q.x, q.z, L.x, L.z) < 160 * 160);
+    const quiet = S.phase === 'transit' || S.phase === 'form' || S.phase === 'home' || (S.phase === 'launch' && age > 14) || fbFar;
     if (quiet && !S.user && !S.laTarget && S.mission !== 'dumbo' && S.shots >= 2) {
       const next = WW.camFinder && WW.camFinder.about(L);
       if (!next || next.etaReal > 35) { end(true, 'complete'); return null; }
     }
     // Reverse view from the threatened deck before the run. Only when
     // the same aircraft can actually be seen and there is time to come back.
-    if (!S.user && S.laTarget && !S.shipSeen && S.shots && L.ordnance &&
-        (S.phase === 'transit' || S.phase === 'bandits') && WW.camLook.active()) {
+    if (!S.user && S.laTarget && S.laTarget.alive && !S.laTarget.removed && !S.shipSeen && S.shots && L.ordnance &&
+        (S.phase === 'transit' || S.phase === 'bandits') && WW.camLook && WW.camLook.active() &&
+        WW.dist(L.x, L.z, S.laTarget.x, S.laTarget.z) < 380) {
       const hit = WW.camLook.forecastFor(S.laTarget);
-      if (hit && hit.etaReal > 15 && hit.etaReal < 26 && WW.camScenes.attackers(S.laTarget, 180).includes(L)) {
+      if (hit && hit.etaReal > 15 && hit.etaReal < 32) {
         S.shipSeen = true; S.last = 'ships'; S.shots++;
+        log.push({ sk: 'ships', kind: 'aa', phase: S.phase, at: now, dur: 4.5, hard: true });
         return { kind: 'aa', subj: S.laTarget, att: L, dur: 4.5, story: true, ships: true, hard: true };
       }
     }
@@ -374,7 +382,7 @@ window.WW = window.WW || {};
   // per frame, before the director (wraps WW.cam.update)
   function tick(rdt) {
     const st = WW.game && WW.game.state, fc = WW.freecam && WW.freecam.active();
-    if (st !== 'battle' || WW.cam.mode !== 'director') { if (S) end(true); return; }
+    if (st !== 'battle' || WW.cam.mode !== 'director') { if (S) end(!(WW.cam._shot && WW.cam._shot() && WW.cam._shot().finale)); return; }
     const now = wall();
     if (fc) { // the user drives the camera: a story on the subject they follow pauses and resumes when they let go
       if (!S) return;
@@ -398,12 +406,14 @@ window.WW = window.WW || {};
       const rest = WW.camDirector ? 12 : 40, busy = WW.camDirector && WW.camDirector.arcBusy();
       // (camera6: with the look-ahead, a filler story (a CAP fight, a flying boat, an ace) waits while a surface action is on:
       // a ship arc of the director's (a gun duel, a torpedo run, a ship under attack) films that instead)
+      if (a && a.mission !== 'strike' && a.mission !== 'dumbo' && WW.camNarrative && WW.camNarrative.act && WW.camNarrative.act() === 'falling') return;
       if (a && a.mission !== 'strike' && WW.camLook && WW.camLook.active() && WW.camDirector && WW.camDirector.shipArcs) { const sb = WW.camDirector.shipArcs()[0]; if (sb && sb.promise >= 8.5) return; }
       if (a && !busy && (a.item ? now - lastEnd >= rest && (WW.camDirector || !WW.camScore || WW.camScore.beats(a.item)) : now >= nextAt && a.score >= 7)) start(a, false);
       return;
     }
     const shot = WW.cam._shot(), locked = !!(WW.cam.locked && WW.cam.locked()); // the attack lock: no cut of any kind
     if (!S.begun) { // waiting for the director's current shot to end; an imminent attack cuts in (not into an action / test / locked shot)
+      if (!S.user && now - S.t0 > 12) { end(true); return; }
       if (!WW.camDirector && !S.imminent && !S.user && now - lastEnd >= 40 && (checkT -= rdt) <= 0) { checkT = 1; const b = bestImminent(); if (b && (!WW.camScore || WW.camScore.beats(b))) start({ lead: b.subj, mission: b.subj.kind === 'fighter' ? 'cap' : 'strike', item: b }, false); }
       if (S.imminent && shot && !shot.stage && !locked && shot.t > (shot.story ? 1.5 : 4) && !(shot.pr >= 99)) shot.dur = Math.min(shot.dur, shot.t);
       return;
@@ -455,6 +465,9 @@ window.WW = window.WW || {};
       // (camera6: still in the air: held to the water whatever the clock (at the true-speed 1x a fall from a dive's height
       // outlasts FALL_MAX real s), up to FALL_CAP)
       else if (shot.t < FALL_CAP && !shot.stage) shot.dur = Math.max(shot.dur, shot.t + 0.5);
+    }
+    if (!S.user && shot && shot.story && !shot.stage && !locked && shot.t > 2.0 && ok(S.lead) && !S.lead.ordnance && targetCataclysm(S.lead)) {
+      end(false, 'complete'); return;
     }
     // a new phase (the push-over, the run, bandits, leaving the deck): cut early to a shot that suits it (never out of a locked attack)
     if (shot && shot.story && !shot.stage && !locked && !S.fall && !shot.cutaway && ok(S.lead) && shot.t > 2.5) {

@@ -140,7 +140,7 @@ window.WW = window.WW || {};
   function pickShot() {
     const sc = WW.camStory && WW.camStory.pick(); // story mode (camera_story.js) owns the cuts while it runs
     if (sc) return startShot(sc);
-    if (shot && shot.finale && shot.finale.s) return coda(shot.finale);
+    if (shot && shot.finale && !shot.finale.coda) return coda(shot.finale);
     const ac = WW.camDirector && !(WW.camNormandy && WW.camNormandy.on()) && WW.camDirector.arcPick(); // a ship arc's next shot, or the establishing shot after an arc (camera_director.js)
     if (ac) { if (ac.kind === 'wide') lastWide = shotCount; return startShot(ac); }
     shotCount++;
@@ -175,6 +175,7 @@ window.WW = window.WW || {};
   }
   // after the finale: the rescuer at the wreck, else a low orbit over the boats where she went down
   function coda(f) {
+    if (f.epilogue && WW.camNarrative) return startShot(WW.camNarrative.codaShot(f));
     const r = WW.endgame && WW.endgame.rescuerNear ? WW.endgame.rescuerNear(f.s.nation, f.x, f.z, 400) : null;
     if (r && !gone(r)) return startShot({ kind: 'orbit', subj: r, r: shipR(r, 0.3, 6), dur: 10, w: 0.04, hgt: 0.14, pr: 99, finale: { coda: true } });
     startShot({ kind: 'orbit', subj: { x: f.x, z: f.z, y: 0, diorama: true }, r: 34 + f.s.stats.length * 0.6, dur: 10, w: 0.035, hgt: 0.12, pr: 99, finale: { coda: true } });
@@ -223,6 +224,7 @@ window.WW = window.WW || {};
   function startShot(c) {
     const previous = shot;
     shot = Object.assign({ t: 0, dur: 8 }, c);
+    if (WW.camNarrative) { shot.dur *= WW.camNarrative.durScale(shot); WW.camNarrative.primeFov(camera, shot); }
     shot.side = Math.random() < 0.5 ? -1 : 1;
     const s = c.subj;
     // Profile a flying boat as it lifts off the lagoon. A tail chase at
@@ -248,7 +250,7 @@ window.WW = window.WW || {};
       }
     } else if (c.kind === 'brace' && WW.camDirector) { // a ship about to be hit: the pose search (camera_director.js)
       WW.camDirector.start(shot);
-    } else if (WW.camScenes && (c.kind === 'duel' || c.kind === 'profile' || c.kind === 'aa' || c.kind === 'base')) {
+    } else if (WW.camScenes && (c.kind === 'duel' || c.kind === 'profile' || c.kind === 'cataclysm' || c.kind === 'aa' || c.kind === 'base')) {
       WW.camScenes.start(shot);
     } else if (c.kind === 'flyby') { // camera slides along the ship's beam, low over the water
       const h = s.heading, fx = Math.cos(h), fz = Math.sin(h), len = s.stats ? s.stats.length : 10;
@@ -420,7 +422,7 @@ window.WW = window.WW || {};
   const locked = () => !!(shot && WW.camLock && WW.camLock.locked(shot));
   // a subject stops being worth filming once it is gone or dead (a sinking ship stays interesting)
   function dull(o) {
-    if (!o || o.diorama) return false;
+    if (!o || o.diorama || (!o.stats && !o.pt && o.alive === undefined)) return false;
     if (gone(o)) return true;
     if (o.stats) return !o.alive && !o.sinking;
     return !o.alive;
@@ -446,7 +448,13 @@ window.WW = window.WW || {};
       WW.on('shipSunk', s => { if (s && WW.game && WW.game.state === 'battle') lastSunk = { s, x: s.x, z: s.z, at: performance.now() / 1000 }; });
       WW.on('victory', () => {
         const ls = lastSunk; lastSunk = null;
-        if (!camera || cam.mode !== 'director' || (WW.freecam && WW.freecam.active()) || forced || !ls || gone(ls.s) || performance.now() / 1000 - ls.at > 15) return;
+        if (!camera || cam.mode !== 'director' || (WW.freecam && WW.freecam.active()) || forced) return;
+        if (WW.camNarrative && WW.camNarrative.opts.epilogue && !(WW.camNormandy && WW.camNormandy.on())) {
+          const r = WW.camNarrative.victoryShot(ls);
+          if (r && r.shot) { startShot(r.shot); if (r.slow && WW.camAction && WW.camAction.finale) WW.camAction.finale(r.slow); }
+          return;
+        }
+        if (!ls || gone(ls.s) || performance.now() / 1000 - ls.at > 15) return;
         startShot({ kind: 'orbit', subj: ls.s, r: shipR(ls.s, 0.34, 4), dur: 7, w: 0.05, hgt: 0.16, pr: 99, finale: ls });
         if (WW.camAction && WW.camAction.finale) WW.camAction.finale(3.5);
       });
@@ -462,9 +470,10 @@ window.WW = window.WW || {};
       const src = WW.renderer.domElement;
       fade.width = src.width; fade.height = src.height;
       fctx.drawImage(src, 0, 0);
+      if (WW.camNarrative) WW.camNarrative.primeFov(camera, shot);
       fade.style.transition = 'none'; fade.style.opacity = '1';
       void fade.offsetWidth; // restart the transition
-      fade.style.transition = 'opacity 0.5s ease-out'; fade.style.opacity = '0'; // ease-out: the old frame dissolves at once (1.4 s ease-in-out held a still frame at every cut: read as a freeze)
+      fade.style.transition = 'opacity ' + (WW.camNarrative ? WW.camNarrative.fadeSec(shot) : 0.5) + 's ease-out'; fade.style.opacity = '0'; // ease-out: the old frame dissolves at once (1.4 s ease-in-out held a still frame at every cut: read as a freeze)
     },
     target() { return L; },
     current() { return { P, L }; },
@@ -506,15 +515,16 @@ window.WW = window.WW || {};
     // a big event cuts in now (camera_scenes.js: a sinking, a magazine), unless the running shot is locked against it
     interrupt(c) {
       if (!camera || cam.mode !== 'director' || forced || !(WW.game && WW.game.state === 'battle') || (WW.freecam && WW.freecam.active())) return false;
-      if (shot && ((shot.user && !shot.fkey) || shot.pr >= 99 || shot.subj === c.subj)) return false;
-      if (shot && shot.t < 5 && c.pr < 11) return false;                      // a cut into a fresh shot: only for the biggest kind
-      if (shot && WW.camLock && !WW.camLock.allows(shot, c.pr)) return false;
-      if (!c.nd && WW.camDirector && !WW.camDirector.arcAllows(c)) return false; // an arc in progress: only a carrier struck, a CV / BB blowing up or going down
+      const sameCat = !!(c.cataclysm && shot && shot.subj === c.subj && shot.kind !== c.kind && !(shot.kind === 'cataclysm' && shot.why === 'mag'));
+      if (shot && ((shot.user && !shot.fkey) || shot.pr >= 99 || (shot.subj === c.subj && !sameCat))) return false;
+      if (shot && shot.t < 5 && c.pr < 11 && !c.cataclysm) return false;     // a cut into a fresh shot: only for the biggest kind
+      if (shot && !sameCat && WW.camLock && !WW.camLock.allows(shot, c.pr)) return false;
+      if (!c.nd && !sameCat && WW.camDirector && !WW.camDirector.arcAllows(c)) return false; // an arc in progress: only a carrier struck, a CV / BB blowing up or going down
       if (WW.camStory && WW.camStory.active() && WW.camStory.interrupted) WW.camStory.interrupted(c);
       startShot(c);
       return true;
     },
-    cut() { forced = null; shot = null; }, // the next update picks a new shot (story mode start / end)
+    cut() { if (WW.game && WW.game.state === 'victory' && shot && shot.finale) return; forced = null; shot = null; }, // the next update picks a new shot (story mode start / end)
     snap() { forced = null; shot = null; snapNext = true; fadeReady = true; cam.update(0); },
     update(rdt) {
       if (!camera) return;
@@ -523,6 +533,7 @@ window.WW = window.WW || {};
       const fc = WW.freecam && WW.freecam.active();
       if (WW.camAction) WW.camAction.tick(rdt, (st === 'battle' || (st === 'victory' && shot && shot.finale && shot.finale.s)) && cam.mode === 'director' && !fc); // slow motion only on director shots (and the finale)
       if (st === 'setup' || !st || cam.mode === 'map') {
+        if (WW.camNarrative) WW.camNarrative.primeFov(camera, null);
         gP.set(W / 2, mapDist * Math.sin(OV_PITCH), mapTz + mapDist * Math.cos(OV_PITCH)); gL.set(W / 2, 0, mapTz);
       } else if (fc) {
         // the user has the camera: no cut, just ease from wherever we are; the director resumes later
@@ -542,9 +553,10 @@ window.WW = window.WW || {};
         }
         if (shot.kind !== 'wide' && !shot.noCompose && (shot.aim || shot.last)) compose(shot.aim || shot.last);
       }
-      if (snapNext && fade && !fadeReady && rdt > 0 && !first) { fadeWant = true; } // grab the old frame first (afterRender)
-      else if (snapNext) { P.copy(gP); L.copy(gL); snapNext = false; fadeReady = false; first = false; g0ok = false; }
+      if (snapNext && fade && !fadeReady && rdt > 0 && !first) { fadeWant = true; if (WW.camNarrative) WW.camNarrative.holdFadeFov(camera); } // grab the old frame first (afterRender)
+      else if (snapNext) { if (WW.camNarrative) WW.camNarrative.primeFov(camera, shot); P.copy(gP); L.copy(gL); snapNext = false; fadeReady = false; first = false; g0ok = false; }
       else {
+        if (WW.camNarrative) WW.camNarrative.stepFov(camera, shot, rdt);
         // heavy easing for the director, crisp for the user; action shots set their own (crisper) rates
         const soft = manual && WW.freecam.soft ? WW.freecam.soft() : 1; // eased right after the user takes over
         if (!manual) _d0.copy(L).sub(P);
@@ -560,6 +572,7 @@ window.WW = window.WW || {};
       camera.position.copy(P);
       camera.lookAt(L);
       camera.updateMatrixWorld();
+      if (WW.camNarrative) WW.camNarrative.applyShake(camera, rdt);
     },
     easeTo
   };

@@ -26,7 +26,7 @@ window.WW = window.WW || {};
   const isShip = s => s && s.stats && !s.isLand && !s.isBase && !s.removed;
   const CLASS = { carrier: 3, battleship: 1.8, cruiser: 1.3, destroyer: 0.9, submarine: 0.5, pt: 0.5 };
   const cls = s => (s && s.type ? CLASS[s.type] || 1 : 1);
-  const BASE = { torp: 8.4, bomb: 8.3, dive: 7.9, shellbig: 7.0, shellmed: 6.2, sink: 8.8, mag: 9.2, deck: 9 };
+  const BASE = { torp: 8.4, bomb: 8.3, dive: 7.9, shellbig: 7.0, shellmed: 6.2, sink: 8.8, mag: 9.2, deck: 9, break: 9.1, capsize: 9.0, scuttle: 8.8 };
   const LEAD_AIR = [10, 34, 48], LEAD_SHIP = [5, 16, 24];   // real s before the climax an arc opens: [latest, wanted, earliest]
   const TAIL = 12, TICK = 0.25, EV_MAX = 40;                // real s an arc runs past its climax (for planning); sim s of impacts events() lists
   const ST = { plans: 0, air: 0, ship: 0, cv: 0, doomed: 0, superseded: 0, hints: 0, rejected: 0, byKind: {} };
@@ -51,7 +51,8 @@ window.WW = window.WW || {};
       let kind = null, tgt = null;
       if (e.k === 'imp' && e.hit) { kind = e.w === 'torpedo' ? 'torp' : 'bomb'; tgt = e.hit; }
       else if (e.k === 'sh') { kind = e.cal === 'big' ? 'shellbig' : 'shellmed'; tgt = e.hit; }
-      else if (e.k === 'sunk' || e.k === 'mag' || e.k === 'deck') { kind = e.k === 'sunk' ? 'sink' : e.k; tgt = e.s; }   // (known ahead: the camera is on her when she goes)
+      else if (e.k === 'sunk' || e.k === 'mag' || e.k === 'deck' || e.k === 'break' || e.k === 'capsize' || e.k === 'scuttle') { kind = e.k === 'sunk' ? 'sink' : e.k; tgt = e.s; }   // (known ahead: the camera is on her when she goes)
+      else if (e.k === 'hit' && e.kind === 'deck' && (e.a || 0) >= 300) { kind = 'deck'; tgt = e.s; }
       if (!kind) continue;
       const dt = WW.lookahead.dt(e); if (dt < 0 || dt > EV_MAX) continue;
       const s = WW.lookahead.obj(tgt); if (!isShip(s) || (!s.alive && !s.sinking)) continue;
@@ -125,8 +126,18 @@ window.WW = window.WW || {};
     if (plCache && n - plAt < 30) return plCache;   // (a quarter sim s)
     plAt = n;
     const F = WW.lookahead.future(2), items = [], strikes = new Map(), ships = new Map();
-    const sunk = new Map(), mag = new Set();
-    for (const e of F) { if (e.k === 'sunk' && !sunk.has(e.s)) sunk.set(e.s, WW.lookahead.dt(e)); if (e.k === 'mag') mag.add(e.s); }
+    const sunk = new Map(), mag = new Set(), deckSet = new Set(), brkSet = new Set(), catAt = new Map();
+    for (const e of F) {
+      if (e.k === 'sunk' && !sunk.has(e.s)) sunk.set(e.s, WW.lookahead.dt(e));
+      if (e.k === 'mag') mag.add(e.s);
+      const isDeck = e.k === 'deck' || (e.k === 'hit' && e.kind === 'deck' && (e.a || 0) >= 300);
+      const isBrk = e.k === 'break' || e.k === 'capsize';
+      if (isDeck && e.s) deckSet.add(e.s);
+      if (isBrk && e.s) brkSet.add(e.s);
+      if ((e.k === 'mag' || isDeck || isBrk || e.k === 'scuttle') && e.s && !catAt.has(e.s)) {
+        const dt = WW.lookahead.dt(e); if (dt >= 3) catAt.set(e.s, dt);
+      }
+    }
     const fate = new Map();   // plane id -> { drop, hit, down, downAt, wet }
     const F_ = id => fate.get(id) || (fate.set(id, {}), fate.get(id));
     for (const e of F) {
@@ -156,7 +167,8 @@ window.WW = window.WW || {};
       it.climax = it.hitT < 1e9 ? it.hitT : it.dropT < 1e9 ? it.dropT + 3 : Math.min(it.downT || 1e9, ...it.members.map(m => m.f.att !== undefined ? m.f.att + 8 : 1e9));
       if (!(it.climax < 1e8)) continue;
       it.sinks = sk !== undefined && sk >= it.climax - 1 && sk < it.climax + 60;
-      it.value = cls(T) * (it.hits ? 1 + 0.9 * Math.min(4, it.hits) + (it.sinks ? 2.5 : 0) + (mag.has(tid) && it.sinks ? 1 : 0) : 0.35) + 0.3 * Math.min(5, it.downs);
+      const cat = it.hits && (deckSet.has(tid) || brkSet.has(tid)) ? 1.2 * cls(T) : 0;
+      it.value = cls(T) * (it.hits ? 1 + 0.9 * Math.min(4, it.hits) + (it.sinks ? 2.5 : 0) + (mag.has(tid) && it.sinks ? 1 : 0) : 0.35) + cat + 0.3 * Math.min(5, it.downs);
       items.push(it);
     }
     // ship arcs: a torpedo spread that hits (or a charge), a gun duel that scores
@@ -172,20 +184,27 @@ window.WW = window.WW || {};
       }
     }
     for (const it of ships.values()) {
-      const T = it.target, sk = sunk.get('s' + T.id);
+      const T = it.target, tid = 's' + T.id, sk = sunk.get(tid);
       if (it.kind === 'duel' && it.hits < 2) continue;
       it.climax = it.hitT < 1e9 ? it.hitT : (it.fire || 0) + 10;
       it.sinks = sk !== undefined && sk >= it.climax - 1 && sk < it.climax + 60;
-      it.value = cls(T) * (it.kind === 'duel' ? 0.5 + 0.25 * Math.min(6, it.hits) + 0.2 * Math.min(4, it.big) : 0.8 + 0.9 * Math.min(3, it.hits)) + (it.sinks ? 2.5 * cls(T) : 0) + (it.hits ? 0 : -0.8);
+      const cat = it.hits && (deckSet.has(tid) || brkSet.has(tid)) ? 1.2 * cls(T) : 0;
+      it.value = cls(T) * (it.kind === 'duel' ? 0.5 + 0.25 * Math.min(6, it.hits) + 0.2 * Math.min(4, it.big) : 0.8 + 0.9 * Math.min(3, it.hits)) + (it.sinks ? 2.5 * cls(T) : 0) + cat + (it.hits ? 0 : -0.8);
       items.push(it);
     }
-    // camera6: a CRIPPLE FINISHED OFF: a ship that goes down within the horizon with no arc above leading to it (shells, a
-    // destroyer's torpedoes, the last of her flooding): her last minutes from her own deck / an orbit, the sinking the climax
+    // camera6: a CRIPPLE FINISHED OFF / CATACLYSM: a ship going down or suffering a deck/magazine/break/scuttle catastrophe with no arc above covering her
     for (const [tid, dt] of sunk) {
       if (dt < 3) continue;
       const T = WW.lookahead.obj(tid); if (!isShip(T) || !T.alive || T.type === 'pt' || T.type === 'submarine') continue;
       if (items.some(it => it.target === T && it.sinks)) continue;
-      items.push({ kind: 'finish', target: T, subj: T, climax: dt, sinks: true, hits: 1, value: cls(T) * 1.6 });
+      items.push({ kind: 'finish', target: T, subj: T, climax: dt, sinks: true, hits: 1, value: cls(T) * (1.6 + (mag.has(tid) || deckSet.has(tid) || brkSet.has(tid) ? 1.2 : 0)) });
+    }
+    for (const [tid, dt] of catAt) {
+      const T = WW.lookahead.obj(tid);
+      if (!isShip(T) || !T.alive || (T.type !== 'carrier' && T.type !== 'battleship' && T.type !== 'cruiser')) continue;
+      if (items.some(it => (it.target === T || it.subj === T) && Math.abs(it.climax - dt) < 20)) continue;
+      const sk = sunk.get(tid), sinks = sk !== undefined && sk >= dt - 1 && sk < dt + 45;
+      items.push({ kind: 'finish', target: T, subj: T, climax: dt, sinks, hits: 1, value: cls(T) * (sinks ? 2.6 : 2.2) });
     }
     for (const it of items) {
       it.climaxR = sim2real(it.climax);
@@ -197,7 +216,8 @@ window.WW = window.WW || {};
         const fR = sim2real(it.fire);
         it.openR = Math.min(it.openR, fR - LEAD_SHIP[1]); it.earlyR = Math.min(it.earlyR, fR - LEAD_SHIP[2]);
       }
-      it.endR = it.climaxR + TAIL + (it.sinks ? 6 : 0);
+      const major = it.target && (it.target.type === 'carrier' || it.target.type === 'battleship' || it.target.type === 'cruiser');
+      it.endR = it.climaxR + (it.sinks ? (major ? Math.max(TAIL + 6, sim2real(7.8)) : TAIL + 6) : TAIL);
       it.cv = it.target && it.target.type === 'carrier' && (it.hits > 0 || it.kind === 'strike');
     }
     // the after-battle reel (highlights): prefer(spec) points the director at a known clip: the items about its ship with
@@ -309,7 +329,7 @@ window.WW = window.WW || {};
   // magazine or a sinking due in GUARD_WIN real s gets the brace on her, unless the camera already shows her (the impact
   // point in frame and near), or the running shot is the last seconds of an attack (a carrier struck still breaks into an
   // attack on a smaller ship). Inside a story the brace is an insert (the story resumes after); else a cut.
-  const GUARD_WIN = [1.0, 8], GUARD_K = { torp: 1, bomb: 1, dive: 1, mag: 1, deck: 1, sink: 1, shellbig: 1 };
+  const GUARD_WIN = [1.0, 8], GUARD_K = { torp: 1, bomb: 1, dive: 1, mag: 1, deck: 1, sink: 1, shellbig: 1, break: 1, capsize: 1, scuttle: 1 };
   let guarded = new WeakMap();
   const guardStats = () => (ST.guard = ST.guard || { n: 0, insert: 0, cut: 0, inView: 0, release: 0 });
   function inView(x, y, z, maxD) {

@@ -35,7 +35,7 @@ window.WW = window.WW || {};
   const KIND = { carrier: 'carrier', battleship: 'battleship', cruiser: 'cruiser', destroyer: 'destroyer', submarine: 'submarine', pt: 'PT boat' };
   const BASE = { torp: 8.4, bomb: 8.3, dive: 7.9, shellbig: 7.0, shellmed: 6.2 };   // the ladder rung of an impact on a ship of value 1
   const LEAD = [1.2, 9], MIN_T = 4, BIG = 3, BEAT = 2.6, MAXB = 16, TICK = 0.25, MIN_PR = 6.5, GRAV = 9.8;
-  const FLOOR = { wide: 2, low: 3, flyby: 3, orbit: 3, chase: 3, story: 5, duel: 4, base: 4, aa: 4, profile: 4, ots: 4, brace: 3, field: 4 };
+  const FLOOR = { wide: 2, low: 3, flyby: 3, orbit: 3, chase: 3, story: 5, duel: 4, base: 4, aa: 4, profile: 4, cataclysm: 9, ots: 4, brace: 3, field: 4 };
   const ST = { cuts: 0, braces: 0, rejected: 0, lifts: 0, f: 0, byKind: {} };
   const log = [];
   const realS = s => (WW.camFinder ? WW.camFinder.realS(s) : s * 2);
@@ -413,7 +413,8 @@ window.WW = window.WW || {};
     const s = sa.subj, t = sa.target, A = [s, t].filter(Boolean);
     if (!s.alive && !s.sinking) return null;
     for (const v of events()) {
-      if (A.indexOf(v.target) < 0 || v.t > 9 || v.t < 0.8) continue;
+      const maxT = (sa.kind === 'duel' && sa.last === 'duel' && v.target === t) ? 11 : 9;
+      if (A.indexOf(v.target) < 0 || v.t > maxT || v.t < 0.8) continue;
       const e = v._f; sa.last = 'brace'; sa.shots++;
       return { user: sa.user, fkey: sa.user, kind: 'brace', subj: v.target, ev: e, hold: e.raw, pr: e.raw, dur: WW.clamp(v.tLast + BEAT, 4, 14), why: v.kind, label: labelOf(e), arc: sa.rec.id };
     }
@@ -550,12 +551,14 @@ window.WW = window.WW || {};
       if (b && b.promise >= ARC_MIN && startShipArc(b)) { ST.cuts++; const k = 'arc:' + b.kind; ST.byKind[k] = (ST.byKind[k] || 0) + 1; log.push({ at: wall(), from: shot.kind, to: k + ' ' + b.promise.toFixed(1) }); return; }
     }
     // the filler shots: the best candidate against the running shot's worth plus hysteresis
-    const C = WW.cam._candidates(), A = about(shot), b = bestOf(C, A);
+    const C = WW.cam._candidates(), A = about(shot);
+    if (WW.camNarrative) WW.camNarrative.adjustCandidates(C);
+    const b = bestOf(C, A);
     // Let quiet two-shot sequences play out unless a real attack opens.
     if (b && b.pr < 7.5 && (shot.kind === 'wide' || shot.matchSide || (b.subj.state === 'depart' && shot.t < 9))) return;
     if (!b || b.pr < MIN_PR || (shot.t < 1.5 && b.pr < 11)) return;
-    const w = worth(shot, C, A);
-    let need = shot.t < MIN_T ? w + BIG : w + WW.lerp(2, 0.8, WW.clamp((shot.t - MIN_T) / Math.max(1, (shot.dur || 10) - MIN_T), 0, 1));
+    const w = worth(shot, C, A), minT = WW.camNarrative ? WW.camNarrative.minCutT() : MIN_T;
+    let need = shot.t < minT ? w + BIG : w + WW.lerp(2, 0.8, WW.clamp((shot.t - minT) / Math.max(1, (shot.dur || 10) - minT), 0, 1));
     if (L) need = Math.max(need, w + (L.why === 'sinking' ? 1.5 : BIG));
     if (b.pr <= need) return;
     const from = shot.kind + ' ' + w.toFixed(1);
@@ -573,6 +576,7 @@ window.WW = window.WW || {};
       wideNext = false;
       // (camera5: a carrier hit known to land within 9 s: no establishing shot first, the brace on her; camera6: a battleship too)
       if (WW.camLook && WW.camLook.active()) for (const v of events()) if (v.target && (v.target.type === 'carrier' || v.target.type === 'battleship') && v.t > 1.5 && v.t < 9) { const e = v._f; return { kind: 'brace', subj: v.target, ev: e, hold: e.raw, pr: e.raw, dur: WW.clamp(v.tLast + BEAT, 4, 12), why: v.kind, label: labelOf(e) }; }
+      if (WW.camNarrative && WW.camNarrative.suppressWide()) return null;
       // Keep geography across the cut, or go straight to the next action.
       const prev = WW.cam._shot();
       if (WW.camScenes && WW.camScenes.bigNow() >= 8) return null;
@@ -597,6 +601,7 @@ window.WW = window.WW || {};
     if (c.kind === 'duel') return nameOf(s) + ' firing on ' + nameOf(t);
     if (c.kind === 'aa') return nameOf(s) + ' under air attack';
     if (c.kind === 'profile') return nameOf(s) + ' going down';
+    if (c.kind === 'cataclysm') return nameOf(s) + (c.why === 'mag' ? ' exploding' : ' afire');
     if (c.kind === 'base') return 'The airfield under ' + (c.why === 'bombard' ? 'bombardment' : c.why === 'raid' ? 'air attack' : 'alert');
     if (c.plane) return nameOf(s) + ' under attack by ' + sqOf(c.plane);
     return s && s.stats ? nameOf(s).replace(/^the /, 'The ') : 'The action';

@@ -256,13 +256,14 @@ window.WW = window.WW || {};
   }
   // Night camera candidates: lit targets first, then searchlights and burning ships.
   function camHook(add, dur) {
-    // The sun on the horizon (dawn or dusk, elevation -1.5 .. 8 deg): chase a big ship steaming toward it, so it rides
-    // in silhouette against the glowing sky and the gold path on the water.
+    // The sun on the horizon (dawn or dusk, elevation -1.5 .. 8 deg): a low waterline silhouette of a big ship steaming
+    // toward it during quiet stretches, without hijacking active combat.
     const D = WW.dayNight;
     if (D && D.sunElev > -1.5 && D.sunElev < 8) {
+      const busy = WW.camScenes && WW.camScenes.bigNow && WW.camScenes.bigNow() >= 6.5;
       for (const s of WW.world.ships) {
         if (!s.alive || s.sinking || !(s.type === 'battleship' || s.type === 'cruiser' || s.type === 'carrier')) continue;
-        if (Math.cos(s.heading - D.sunAz) > 0.75) add(8.8, 'chase', s, { dur: dur(14, 18) });
+        if (Math.cos(s.heading - D.sunAz) > 0.75) add(busy ? 5.2 : 7.4, 'low', s, { dur: dur(13, 17) });
       }
     }
     if (n < 0.4) return;

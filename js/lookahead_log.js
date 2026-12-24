@@ -53,6 +53,9 @@ window.WW = window.WW || {};
   WW.on('deckHit', e => {
     if (e && e.ship) rec('deck', { s: sid(e.ship), x: r1(e.x ?? e.ship.x), z: r1(e.z ?? e.ship.z), sx: r1(e.ship.x), sz: r1(e.ship.z) });
   });
+  WW.on('shipBreak', e => { if (e && e.ship) rec('break', { s: sid(e.ship), cause: e.cause || '', x: r1(e.ship.x), z: r1(e.ship.z) }); });
+  WW.on('capsize', e => { if (e && e.ship) rec('capsize', { s: sid(e.ship), x: r1(e.ship.x), z: r1(e.ship.z) }); });
+  WW.on('shipScuttled', s => { if (s) rec('scuttle', { s: sid(s), x: r1(s.x), z: r1(s.z) }); });
   WW.on('waveGo', e => { if (e) rec('go', { cv: sid(e.carrier), tg: who(e.target), nation: e.nation }); });
   // the plane's death (wrapped after aircraft.js; the original runs unchanged)
   if (WW.Plane) {

@@ -33,23 +33,51 @@ window.WW = window.WW || {};
     if (sub.kind === 'torpedo' && sub.phase === 'run' && sub.target && WW.dist(sub.x, sub.z, sub.target.x, sub.target.z) < (sub.dropR || 100) + 80) return false;
     return true;
   }
-  const SLOW_GAP = 20;                       // at most one slow motion per 20 real seconds
+  const SLOW_GAP = 20;                       // legacy flat cooldown: at most one slow motion per 20 real seconds
   const ease = x => x * x * (3 - 2 * x);
   const V = () => new THREE.Vector3();
-  let clock = 0, slowAt = -1e9, slowLast = -1e9, live = false, holdFn = null, holdMax = 0;
+  const tiered = () => !(WW.camNormandy && WW.camNormandy.on()) && (!WW.camNarrative || WW.camNarrative.opts.tierSlow);
+  const tierDur = tr => tr === 3 ? 2.3 : tr === 1 ? 1.2 : 1.8;
+  const tierHoldPt = tr => tr === 3 ? 1.65 : tr === 1 ? 0.82 : 1.3;
+  let clock = 0, slowAt = -1e9, slowLast = -1e9, slowCatLast = -1e9, slowTier = 2, live = false, holdFn = null, holdMax = 0;
 
-  // until (optional): hold the 0.5x while until() is true, at most max real s
-  function slowmo(until, max) {
-    if (!live || clock - slowLast < SLOW_GAP) return false;
-    slowAt = slowLast = clock; holdFn = typeof until === 'function' ? until : null; holdMax = max || 0;
+  // until (optional): hold the warp peak while until() is true, at most max real s; tier: 1 (0.66x), 2 (0.50x), 3 (0.42x cataclysm)
+  function slowmo(until, max, tier) {
+    if (!live) return false;
+    if (typeof until === 'number') { tier = until; until = null; }
+    if (!tiered()) {
+      if (clock - slowLast < SLOW_GAP) return false;
+      slowTier = 2; slowAt = slowLast = clock; holdFn = typeof until === 'function' ? until : null; holdMax = max || 0;
+      return true;
+    }
+    if (typeof until === 'function') {
+      if (WW.camNarrative && !WW.camNarrative.opts.diveSlow) return false;
+      tier = tier || 1;
+    } else if (tier === undefined) {
+      tier = 1;
+    }
+    const running = (clock - slowAt < tierDur(slowTier)) || !!holdFn;
+    if (running && tier < slowTier) return false;
+    if (tier === 1) {
+      if (clock - slowLast < 35) return false;
+      if (WW.camLook && WW.camLook.active && WW.camLook.active() && WW.camLook.events &&
+          WW.camLook.events().some(e => e.s && (e.s.type === 'carrier' || e.s.type === 'battleship') && e.etaReal < 22)) return false;
+    } else if (tier === 2) {
+      if (!(running && slowTier === 1) && clock - slowLast < 15) return false;
+    } else {
+      if (clock - slowCatLast < 3.0) return false;
+      slowCatLast = clock;
+    }
+    slowTier = tier; slowAt = slowLast = clock; holdFn = typeof until === 'function' ? until : null; holdMax = max || 0;
     return true;
   }
-  // 1 -> 0.5 over 0.3 s, hold to 1.3 s, back to 1 by 1.8 s
-  function warpAt(t) {
-    if (t < 0 || t > 1.8) return 1;
-    if (t < 0.3) return 1 - 0.5 * ease(t / 0.3);
-    if (t < 1.3) return 0.5;
-    return 0.5 + 0.5 * ease((t - 1.3) / 0.5);
+  // Tier 1: 0.66x over 1.2s; Tier 2 (and legacy): 0.50x over 1.8s; Tier 3: 0.42x over 2.3s
+  function warpAt(t, tr) {
+    const d = tierDur(tr);
+    if (t < 0 || t > d) return 1;
+    if (tr === 1) return t < 0.22 ? 1 - 0.34 * ease(t / 0.22) : t < 0.82 ? 0.66 : 0.66 + 0.34 * ease((t - 0.82) / 0.38);
+    if (tr === 3) return t < 0.28 ? 1 - 0.58 * ease(t / 0.28) : t < 1.65 ? 0.42 : 0.42 + 0.58 * ease((t - 1.65) / 0.65);
+    return t < 0.3 ? 1 - 0.5 * ease(t / 0.3) : t < 1.3 ? 0.5 : 0.5 + 0.5 * ease((t - 1.3) / 0.5);
   }
 
   function shipOf(o) { return o && o.stats && !o.removed ? o : null; }
@@ -98,7 +126,8 @@ window.WW = window.WW || {};
     const shot = WW.cam && WW.cam._shot && WW.cam._shot();
     if (!shot || !shot.stage || !ev || ev.proj !== shot.proj || shot.stage === 'hold') return;
     const hit = !!ev.ship;
-    shot.stage = 'hold'; shot.proj = null; shot.st = 0; shot.hold = hit ? HOLD_HIT : HOLD_MISS;
+    const isCat = hit && WW.camScenes && WW.camScenes.isCataclysm && WW.camScenes.isCataclysm(ev.ship);
+    shot.stage = 'hold'; shot.proj = null; shot.st = 0; shot.hold = hit ? (isCat ? 1.35 : HOLD_HIT) : HOLD_MISS;
     shot.from = shot.aim.clone(); shot.fromObj = null;
     if (!hit && shot.salvoAim) {
       // Stay with the explosion instead of swinging back to a splash.
@@ -106,7 +135,7 @@ window.WW = window.WW || {};
       return;
     }
     shot.aim.set(ev.x, hit ? 1.8 : 0.8, ev.z);
-    if (hit) shot.slow = slowmo();
+    if (hit) shot.slow = slowmo(null, 0, (ev.ship.type === 'carrier' || ev.ship.type === 'battleship') ? 2 : 1);
   }
 
   // the composition subject eases from the old one (still moving) to the new one: no snap in the framing
@@ -239,7 +268,7 @@ window.WW = window.WW || {};
     if (f && !f.alive && !(f.hp > 0)) { // shot down (a landing or a ditching is not a kill)
       if (!shot.foeDead) { // the latched foe just went down: a kill on camera
         shot.foeDead = 1e-3;
-        if (Math.hypot(f.x - a.x, f.y - a.y, f.z - a.z) < 40) shot.slow = slowmo();
+        if (Math.hypot(f.x - a.x, f.y - a.y, f.z - a.z) < 40) shot.slow = slowmo(null, 0, 1);
         shot.dur = Math.max(shot.dur, shot.t + 3);
       } else shot.foeDead += rdt;
     }
@@ -269,14 +298,26 @@ window.WW = window.WW || {};
     shot.aim.copy(_a).lerp(gL, 0.35);
   }
 
+  function onCataclysm(ev, capOnly) {
+    const s = ev && (ev.ship || (ev.stats ? ev : null));
+    if (!live || !s || (capOnly && s.type !== 'carrier' && s.type !== 'battleship')) return;
+    const shot = WW.cam && WW.cam._shot && WW.cam._shot();
+    if (!shot) return;
+    if (shot.stage === 'hold' && (shot.tship === s || shot.subj === s)) shot.hold = Math.min(shot.hold, 1.35);
+    if (shot.subj === s || shot.tship === s || shot.target === s || inFrame(s)) slowmo(null, 0, 3);
+  }
+
   WW.camAction = {
-    slowmo, // night_fx.js: a star shell revealing a target
-    // the round's last sinking (camera.js finale): 0.5x held for max real s, whatever the gap since the last one
-    finale(max) { slowAt = slowLast = clock; holdFn = () => true; holdMax = max || 3; },
+    slowmo, // night_fx.js: a star shell revealing a target (0-arg -> Tier 1)
+    // the round's last sinking (camera.js finale): held slow-motion, whatever the gap since the last one
+    finale(max) { slowTier = tiered() ? 3 : 2; if (slowTier === 3) slowCatLast = clock; slowAt = slowLast = clock; holdFn = () => true; holdMax = max || 3; },
     init() {
       WW.on('weaponDropped', onDrop);
       WW.on('weaponImpact', onImpact);
-      WW.on('roundStart', () => { slowAt = -1e9; holdFn = null; WW.time.warp = 1; });
+      WW.on('magazine', ev => onCataclysm(ev, false));
+      WW.on('deckHit', ev => onCataclysm(ev, false));
+      WW.on('shipBreak', ev => onCataclysm(ev, true));
+      WW.on('roundStart', () => { slowAt = -1e9; slowLast = -1e9; slowCatLast = -1e9; slowTier = 2; holdFn = null; WW.time.warp = 1; });
     },
     // shot goals for the action kinds; returns true when it filled gP / gL
     goal(shot, gP, gL, rdt) {
@@ -300,13 +341,14 @@ window.WW = window.WW || {};
     tick(rdt, on) {
       clock += rdt; live = on;
       if (!on) { slowAt = -1e9; holdFn = null; }
-      if (holdFn) { // a held slow motion: stay at 0.5x, then ease out from where it lets go
+      if (holdFn) { // a held slow motion: stay at peak warp, then ease out from where it lets go
+        const hp = tierHoldPt(tiered() ? slowTier : 2);
         let go = false; try { go = clock - slowAt < holdMax && holdFn(); } catch (e) { go = false; }
-        if (go && clock - slowAt > 1.3) slowAt = clock - 1.3;
+        if (go && clock - slowAt > hp) slowAt = clock - hp;
         if (!go) holdFn = null;
       }
-      WW.time.warp = warpAt(clock - slowAt);
+      WW.time.warp = warpAt(clock - slowAt, tiered() ? slowTier : 2);
     },
-    _dbg() { return { clock, slowAt, slowLast, warp: WW.time.warp, live }; }
+    _dbg() { return { clock, slowAt, slowLast, slowCatLast, slowTier, warp: WW.time.warp, live }; }
   };
 })(window.WW);
